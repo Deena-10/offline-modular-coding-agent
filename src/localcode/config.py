@@ -32,6 +32,11 @@ class LocalCodeConfig(BaseModel):
     temperature_json: float = Field(default=0.0, ge=0.0, le=2.0)
     keep_alive: str = "30m"
     request_timeout_seconds: float = Field(default=120.0, gt=0.0)
+    num_predict_coder: int = Field(default=1200, ge=64)
+    num_predict_tester: int = Field(default=1000, ge=64)
+    num_predict_fixer: int = Field(default=1000, ge=64)
+    num_predict_planner: int = Field(default=800, ge=64)
+    num_predict_reviewer: int = Field(default=500, ge=64)
     language: str = "python"
     test_command: str = "pytest -q -x"
     source_dirs: list[str] = Field(default_factory=lambda: ["src"])

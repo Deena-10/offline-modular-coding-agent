@@ -1,0 +1,297 @@
+"""Unit tests for the Phase 5 LangGraph workflow using a fake LLM client."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from localcode.config import LocalCodeConfig
+from localcode.git_ops import current_branch
+from localcode.graph.workflow import run_module
+from localcode.workspace import init_project, load_status, parse_module_spec
+
+
+class FakeLLMClient:
+    """Deterministic fake LLM client recording calls and returning scripted responses."""
+
+    def __init__(self, handler: Callable[[list[dict[str, str]], dict[str, Any]], str]) -> None:
+        self.handler = handler
+        self.calls: list[dict[str, Any]] = []
+
+    def chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float | None = None,
+        num_ctx: int | None = None,
+        num_predict: int | None = None,
+        format_schema: dict[str, Any] | None = None,
+        log_path: Path | None = None,
+    ) -> str:
+        meta = {
+            "temperature": temperature,
+            "num_ctx": num_ctx,
+            "num_predict": num_predict,
+            "log_path": log_path,
+        }
+        self.calls.append({"messages": messages, "meta": meta})
+        return self.handler(messages, meta)
+
+
+def _init_git_scratch(repo: Path) -> None:
+    subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True, capture_output=True)
+    init_project(repo, add_gitignore=True)
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+
+
+def _write_two_file_spec(repo: Path) -> Path:
+    spec_path = repo / ".agent" / "modules" / "01_user_model.md"
+    spec_path.write_text(
+        "# Module: User model\n"
+        "## Goal\n"
+        "Provide a User dataclass and repository.\n"
+        "## Files\n"
+        "- create: src/app/user.py\n"
+        "- create: src/app/user_repo.py\n"
+        "- tests: tests/test_user.py\n"
+        "## Allowed imports\n"
+        "- dataclasses, typing\n"
+        "## Interfaces\n"
+        "- class User(id: str, email: str)\n"
+        "- class UserRepo with add(user: User) and get_by_email(email: str) -> User | None\n"
+        "## Depends on\n"
+        "- (none)\n"
+        "## Acceptance criteria\n"
+        "- email must contain @ or ValueError is raised\n"
+        "- get_by_email returns None for unknown email\n",
+        encoding="utf-8",
+    )
+    return spec_path
+
+
+def test_workflow_two_files_happy_path_and_tester_sees_only_signatures(tmp_path: Path) -> None:
+    _init_git_scratch(tmp_path)
+    spec = parse_module_spec(_write_two_file_spec(tmp_path))
+
+    tester_prompts: list[str] = []
+
+    def handler(messages: list[dict[str, str]], meta: dict[str, Any]) -> str:
+        sys_msg = messages[0]["content"]
+        usr_msg = messages[1]["content"]
+        assert meta["num_predict"] in {1200, 1000}
+
+        if "TARGET FILE TO WRITE: src/app/user.py" in usr_msg:
+            return (
+                "```python\n"
+                "from dataclasses import dataclass\n\n"
+                "@dataclass(frozen=True)\n"
+                "class User:\n"
+                "    id: str\n"
+                "    email: str\n\n"
+                "    def __post_init__(self) -> None:\n"
+                "        secret_impl_body_marker = 'HIDDEN_BODY'\n"
+                "        if '@' not in self.email:\n"
+                "            raise ValueError('invalid email')\n"
+                "```"
+            )
+        if "TARGET FILE TO WRITE: src/app/user_repo.py" in usr_msg:
+            assert "class User:" in usr_msg  # second Coder call sees first file's signatures
+            return (
+                "```python\n"
+                "from app.user import User\n\n"
+                "class UserRepo:\n"
+                "    def __init__(self) -> None:\n"
+                "        self._users: dict[str, User] = {}\n\n"
+                "    def add(self, user: User) -> None:\n"
+                "        self._users[user.email] = user\n\n"
+                "    def get_by_email(self, email: str) -> User | None:\n"
+                "        return self._users.get(email)\n"
+                "```"
+            )
+        if "TARGET TEST FILE: tests/test_user.py" in usr_msg:
+            tester_prompts.append(sys_msg + "\n" + usr_msg)
+            return (
+                "```python\n"
+                "import pytest\n"
+                "from app.user import User\n"
+                "from app.user_repo import UserRepo\n\n"
+                "def test_user_and_repo() -> None:\n"
+                "    with pytest.raises(ValueError):\n"
+                "        User(id='1', email='bad')\n"
+                "    repo = UserRepo()\n"
+                "    u = User(id='1', email='a@b.com')\n"
+                "    repo.add(u)\n"
+                "    assert repo.get_by_email('a@b.com') == u\n"
+                "    assert repo.get_by_email('missing@b.com') is None\n"
+                "```"
+            )
+        raise AssertionError(f"Unexpected prompt: {usr_msg[:120]}")
+
+    client = FakeLLMClient(handler)
+    cfg = LocalCodeConfig(num_ctx=6144, max_fix_retries=3)
+    final_state = run_module(tmp_path, spec, client=client, app_config=cfg, run_name="test-run")
+
+    assert final_state["status"] == "passing"
+    assert final_state["retry_count"] == 0
+    assert current_branch(tmp_path) == "agent/test-run"
+    assert final_state["commit_sha"] != ""
+
+    # Tester must see public signatures and NEVER the implementation body
+    assert len(tester_prompts) == 1
+    assert "HIDDEN_BODY" not in tester_prompts[0]
+    assert "def get_by_email(self, email: str) -> User | None" in tester_prompts[0]
+
+    # Status, context_map, and logs written in target project
+    status_data = load_status(tmp_path)
+    assert status_data["modules"]["01_user_model"]["status"] == "passing"
+    cm = json.loads((tmp_path / ".agent" / "context_map.json").read_text(encoding="utf-8"))
+    assert "src/app/user.py" in cm
+    assert "src/app/user_repo.py" in cm
+
+    log_dir = tmp_path / ".agent" / "logs" / "test-run" / "01_user_model"
+    log_files = sorted(p.name for p in log_dir.iterdir())
+    assert len(log_files) == 4  # 2 coder + 1 tester + 1 test_run
+
+
+def test_workflow_repeated_error_hash_triggers_escalation(tmp_path: Path) -> None:
+    init_project(tmp_path, add_gitignore=False)
+    spec_path = tmp_path / ".agent" / "modules" / "01_calc.md"
+    spec_path.write_text(
+        "# Module: Calc\n"
+        "## Goal\nAdd two integers.\n"
+        "## Files\n"
+        "- create: src/calc.py\n"
+        "- tests: tests/test_calc.py\n"
+        "## Allowed imports\n- typing\n"
+        "## Interfaces\n- def add(a: int, b: int) -> int\n"
+        "## Depends on\n- (none)\n"
+        "## Acceptance criteria\n- add(2, 3) returns 5\n",
+        encoding="utf-8",
+    )
+    spec = parse_module_spec(spec_path)
+
+    fixer_calls: list[str] = []
+
+    def handler(messages: list[dict[str, str]], _meta: dict[str, Any]) -> str:
+        sys_msg = messages[0]["content"]
+        usr_msg = messages[1]["content"]
+
+        if "TARGET FILE TO WRITE: src/calc.py" in usr_msg:
+            return (
+                "```python\n"
+                "def add(a: int, b: int) -> int:\n"
+                "    return a - b  # intentional bug\n"
+                "```"
+            )
+        if "TARGET TEST FILE: tests/test_calc.py" in usr_msg:
+            return (
+                "```python\n"
+                "from calc import add\n\n"
+                "def test_add() -> None:\n"
+                "    assert add(2, 3) == 5\n"
+                "```"
+            )
+        if "TARGET FILE TO PATCH:" in usr_msg:
+            fixer_calls.append("normal")
+            # Deliberately apply a no-op/still-broken patch so the exact same error hash repeats!
+            return (
+                "<<<<<<< SEARCH\n"
+                "    return a - b  # intentional bug\n"
+                "=======\n"
+                "    return a - b  # still wrong\n"
+                ">>>>>>> REPLACE\n"
+            )
+        if "TARGET FILE TO REGENERATE:" in usr_msg:
+            fixer_calls.append("escalate")
+            assert "FAILED APPROACHES:" in usr_msg
+            assert "Change strategy" in sys_msg
+            return (
+                "```python\n"
+                "def add(a: int, b: int) -> int:\n"
+                "    return a + b\n"
+                "```"
+            )
+        raise AssertionError(f"Unexpected prompt: {usr_msg[:120]}")
+
+    client = FakeLLMClient(handler)
+    cfg = LocalCodeConfig(num_ctx=6144, max_fix_retries=3)
+    final_state = run_module(tmp_path, spec, client=client, app_config=cfg, run_name="esc-run")
+
+    assert final_state["status"] == "passing"
+    assert final_state["escalated"] is True
+    assert fixer_calls == ["normal", "escalate"]
+    assert final_state["retry_count"] == 2
+    assert len(final_state["error_history"]) == 2
+    assert final_state["error_history"][0] == final_state["error_history"][1]
+
+
+def test_workflow_marks_failed_after_retry_cap_and_keeps_files(tmp_path: Path) -> None:
+    init_project(tmp_path, add_gitignore=False)
+    spec_path = tmp_path / ".agent" / "modules" / "01_fail.md"
+    spec_path.write_text(
+        "# Module: Always fail\n"
+        "## Goal\nBroken module.\n"
+        "## Files\n"
+        "- create: src/broken.py\n"
+        "- tests: tests/test_broken.py\n"
+        "## Allowed imports\n- typing\n"
+        "## Interfaces\n- def f() -> int\n"
+        "## Depends on\n- (none)\n"
+        "## Acceptance criteria\n- f() returns 1\n",
+        encoding="utf-8",
+    )
+    spec = parse_module_spec(spec_path)
+
+    def handler(messages: list[dict[str, str]], _meta: dict[str, Any]) -> str:
+        usr_msg = messages[1]["content"]
+        if "TARGET FILE TO WRITE: src/broken.py" in usr_msg:
+            return "```python\ndef f() -> int:\n    return 0\n```"
+        if "TARGET TEST FILE: tests/test_broken.py" in usr_msg:
+            return "```python\nfrom broken import f\ndef test_f():\n    assert f() == 1\n```"
+        if "TARGET FILE TO PATCH:" in usr_msg:
+            return "<<<<<<< SEARCH\n    return 0\n=======\n    return -1\n>>>>>>> REPLACE"
+        return "```python\ndef f() -> int:\n    return -2\n```"
+
+    client = FakeLLMClient(handler)
+    cfg = LocalCodeConfig(num_ctx=6144, max_fix_retries=2)
+    final_state = run_module(tmp_path, spec, client=client, app_config=cfg, run_name="fail-run")
+
+    assert final_state["status"] == "failed"
+    assert final_state["retry_count"] == 2
+    assert (tmp_path / "src" / "broken.py").is_file()
+    assert (tmp_path / ".agent" / "history" / "01_fail_report.md").is_file()
+    assert load_status(tmp_path)["modules"]["01_fail"]["status"] == "failed"
+
+
+def test_workflow_undeclared_import_marks_needs_user(tmp_path: Path) -> None:
+    init_project(tmp_path, add_gitignore=False)
+    spec_path = tmp_path / ".agent" / "modules" / "01_dep.md"
+    spec_path.write_text(
+        "# Module: Missing dep\n"
+        "## Goal\nUse missing dep.\n"
+        "## Files\n"
+        "- create: src/need_dep.py\n"
+        "- tests: tests/test_need_dep.py\n"
+        "## Allowed imports\n- typing\n"
+        "## Interfaces\n- def run() -> None\n"
+        "## Depends on\n- (none)\n"
+        "## Acceptance criteria\n- run works\n",
+        encoding="utf-8",
+    )
+    spec = parse_module_spec(spec_path)
+
+    def handler(_messages: list[dict[str, str]], _meta: dict[str, Any]) -> str:
+        return "```python\nimport imaginary_uninstalled_pkg\ndef run() -> None:\n    pass\n```"
+
+    client = FakeLLMClient(handler)
+    final_state = run_module(tmp_path, spec, client=client, app_config=LocalCodeConfig(), run_name="dep-run")
+
+    assert final_state["status"] == "needs_user"
+    assert "imaginary_uninstalled_pkg" in final_state["report"]
+    assert load_status(tmp_path)["modules"]["01_dep"]["status"] == "needs_user"

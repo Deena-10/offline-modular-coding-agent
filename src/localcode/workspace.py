@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import yaml
+from pydantic import BaseModel, Field
 
 from localcode.config import DEFAULT_EXCLUDE, LocalCodeConfig
 
@@ -284,3 +288,218 @@ def init_project(
         created_files=created,
         gitignore_updated=gitignore_updated,
     )
+
+
+class ModuleSpecError(ValueError):
+    """Raised when a module spec file is missing required sections or violates constraints."""
+
+
+class PlannedFile(BaseModel):
+    """Single file target declared in a module spec."""
+
+    action: str  # "create" | "edit" | "tests"
+    path: str
+
+
+class ModuleSpec(BaseModel):
+    """Parsed .agent/modules/NN_name.md specification."""
+
+    module_id: str
+    title: str
+    goal: str
+    files: list[PlannedFile]
+    production_files: list[PlannedFile]
+    test_files: list[PlannedFile]
+    allowed_imports: list[str]
+    interfaces: list[str]
+    depends_on: list[str] = Field(default_factory=list)
+    acceptance_criteria: list[str]
+    raw_text: str
+
+
+_REQUIRED_SPEC_SECTIONS: tuple[str, ...] = (
+    "goal",
+    "files",
+    "allowed imports",
+    "interfaces",
+    "depends on",
+    "acceptance criteria",
+)
+
+
+def _parse_bullets(section_text: str) -> list[str]:
+    items: list[str] = []
+    for raw_line in section_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith(("- ", "* ")):
+            stripped = stripped[2:].strip()
+        if stripped.lower() in {"(none)", "none", "(empty)", "(module ids, may be empty)", "-"}:
+            continue
+        items.append(stripped)
+    return items
+
+
+def parse_module_spec(spec_path: Path, *, module_id: str | None = None) -> ModuleSpec:
+    """Strictly parse a .agent/modules/NN_name.md spec file."""
+    resolved = spec_path.resolve()
+    if not resolved.is_file():
+        raise ModuleSpecError(f"Module spec file not found: {resolved}")
+
+    raw_text = resolved.read_text(encoding="utf-8")
+    mod_id = module_id or resolved.stem
+
+    title = mod_id
+    sections: dict[str, list[str]] = {}
+    current_heading: str | None = None
+
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("# ") and not stripped.startswith("## "):
+            header = stripped[2:].strip()
+            if header.lower().startswith("module:"):
+                title = header.split(":", maxsplit=1)[1].strip() or mod_id
+            else:
+                title = header or mod_id
+            continue
+        if stripped.startswith("## "):
+            current_heading = stripped[3:].strip().lower()
+            sections.setdefault(current_heading, [])
+            continue
+        if current_heading is not None:
+            sections[current_heading].append(line)
+
+    missing = [sec for sec in _REQUIRED_SPEC_SECTIONS if sec not in sections]
+    if missing:
+        raise ModuleSpecError(
+            f"Module spec '{mod_id}' is missing required section(s): {', '.join(missing)}"
+        )
+
+    goal = "\n".join(sections["goal"]).strip()
+    if not goal:
+        raise ModuleSpecError(f"Module spec '{mod_id}' has an empty ## Goal section.")
+
+    planned_files: list[PlannedFile] = []
+    prod_files: list[PlannedFile] = []
+    test_files: list[PlannedFile] = []
+    for item in _parse_bullets("\n".join(sections["files"])):
+        m = re.match(r"^(create|edit|modify|tests?)\s*:\s*(.+)$", item, re.IGNORECASE)
+        if not m:
+            raise ModuleSpecError(
+                f"Invalid file entry in '{mod_id}': {item!r} (expected 'create:', 'edit:', or 'tests:')"
+            )
+        raw_action = m.group(1).lower()
+        rel_path = m.group(2).strip().replace("\\", "/")
+        if raw_action in {"test", "tests"}:
+            pf = PlannedFile(action="tests", path=rel_path)
+            test_files.append(pf)
+        else:
+            action = "edit" if raw_action in {"edit", "modify"} else "create"
+            pf = PlannedFile(action=action, path=rel_path)
+            prod_files.append(pf)
+        planned_files.append(pf)
+
+    if not (1 <= len(prod_files) <= 3):
+        raise ModuleSpecError(
+            f"Module spec '{mod_id}' must declare 1-3 production files, got {len(prod_files)}."
+        )
+    if len(test_files) < 1:
+        raise ModuleSpecError(
+            f"Module spec '{mod_id}' must declare at least 1 test file ('tests:')."
+        )
+
+    allowed_imports = _parse_bullets("\n".join(sections["allowed imports"]))
+    interfaces = _parse_bullets("\n".join(sections["interfaces"]))
+    if not interfaces:
+        raise ModuleSpecError(f"Module spec '{mod_id}' has an empty ## Interfaces section.")
+
+    depends_on = _parse_bullets("\n".join(sections["depends on"]))
+    acceptance_criteria = _parse_bullets("\n".join(sections["acceptance criteria"]))
+    if not acceptance_criteria:
+        raise ModuleSpecError(
+            f"Module spec '{mod_id}' has an empty ## Acceptance criteria section."
+        )
+
+    return ModuleSpec(
+        module_id=mod_id,
+        title=title,
+        goal=goal,
+        files=planned_files,
+        production_files=prod_files,
+        test_files=test_files,
+        allowed_imports=allowed_imports,
+        interfaces=interfaces,
+        depends_on=depends_on,
+        acceptance_criteria=acceptance_criteria,
+        raw_text=raw_text,
+    )
+
+
+def find_module_spec(project_root: Path, module_name: str) -> Path:
+    """Locate a module spec file in .agent/modules/ by id, filename, or prefix."""
+    modules_dir = resolve_in_jail(project_root, ".agent/modules")
+    if not modules_dir.is_dir():
+        raise ModuleSpecError(f".agent/modules directory not found in {project_root}")
+
+    cleaned = module_name.strip()
+    if cleaned.endswith(".md"):
+        cleaned = cleaned[:-3]
+
+    exact = modules_dir / f"{cleaned}.md"
+    if exact.is_file():
+        return exact
+
+    matches = sorted(p for p in modules_dir.glob("*.md") if p.stem == cleaned or p.stem.startswith(cleaned))
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        names = ", ".join(p.stem for p in matches)
+        raise ModuleSpecError(f"Ambiguous module name {module_name!r}; matches: {names}")
+    raise ModuleSpecError(f"Module spec {module_name!r} not found in {modules_dir}")
+
+
+def load_status(project_root: Path) -> dict[str, Any]:
+    """Load .agent/status.json, returning {'modules': {}} if missing."""
+    status_path = resolve_in_jail(project_root, ".agent/status.json")
+    if not status_path.is_file():
+        return {"modules": {}}
+    loaded = json.loads(status_path.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        return {"modules": {}}
+    if "modules" not in loaded or not isinstance(loaded["modules"], dict):
+        loaded["modules"] = {}
+    return loaded
+
+
+def update_module_status(
+    project_root: Path,
+    module_id: str,
+    status: str,
+    *,
+    last_error: str = "",
+    retry_count: int = 0,
+    duration: float | None = None,
+    branch: str | None = None,
+    commit: str | None = None,
+) -> Path:
+    """Update a module's status entry in .agent/status.json."""
+    status_path = resolve_in_jail(project_root, ".agent/status.json")
+    data = load_status(project_root)
+    entry: dict[str, Any] = {
+        "status": status,
+        "retry_count": retry_count,
+        "last_error": last_error,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if duration is not None:
+        entry["duration"] = round(duration, 3)
+    if branch is not None:
+        entry["branch"] = branch
+    if commit is not None:
+        entry["commit"] = commit
+
+    data["modules"][module_id] = entry
+    status_path.parent.mkdir(parents=True, exist_ok=True)
+    status_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return status_path

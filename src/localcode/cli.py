@@ -15,8 +15,15 @@ from rich.table import Table
 
 from localcode import __version__
 from localcode.config import LocalCodeConfig, load_config
+from localcode.git_ops import GitError
+from localcode.graph.workflow import run_module
 from localcode.llm.client import OllamaClient, OllamaError, RunningModelInfo
-from localcode.workspace import init_project
+from localcode.workspace import (
+    ModuleSpecError,
+    find_module_spec,
+    init_project,
+    parse_module_spec,
+)
 
 app = typer.Typer(
     name="localcode",
@@ -371,3 +378,66 @@ def init(
                 "[yellow]Warning:[/yellow] Hardware check reported issues. "
                 "Fix them and run `localcode check` before running modules."
             )
+
+
+@app.command()
+def run(
+    module: str = typer.Argument(..., help="Module ID or prefix in .agent/modules/ (e.g. 01_user_model)."),
+    run_name: str | None = typer.Option(
+        None,
+        "--run-name",
+        help="Git run branch suffix (agent/<run-name>) and log folder name.",
+    ),
+    yes_dirty: bool = typer.Option(
+        False,
+        "--yes-dirty",
+        help="Proceed even if the target project's git working tree has uncommitted changes.",
+    ),
+) -> None:
+    """Run a single module spec end-to-end in the current project."""
+    project_root = Path.cwd().resolve()
+    config = load_config(project_root)
+
+    try:
+        spec_path = find_module_spec(project_root, module)
+        spec = parse_module_spec(spec_path)
+    except ModuleSpecError as exc:
+        console.print(f"[red]Spec error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    def _confirm_dirty(reason: str) -> bool:
+        if yes_dirty:
+            return True
+        return typer.confirm(f"{reason} Proceed anyway?", default=False)
+
+    def _confirm_write(reason: str) -> bool:
+        return typer.confirm(f"{reason}. Allow?", default=False)
+
+    with OllamaClient(config) as client:
+        try:
+            final_state = run_module(
+                project_root,
+                spec,
+                client=client,
+                app_config=config,
+                run_name=run_name,
+                confirm_callback=_confirm_write,
+                confirm_dirty=_confirm_dirty,
+            )
+        except GitError as exc:
+            console.print(f"[red]Git error:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+    status = final_state["status"]
+    color = "green" if status == "passing" else ("yellow" if status == "needs_user" else "red")
+    console.print(f"[{color}]Module {spec.module_id}: {status.upper()}[/{color}]")
+    if final_state.get("branch_name"):
+        console.print(f"Branch: {final_state['branch_name']}")
+    if final_state.get("commit_sha"):
+        console.print(f"Commit: {final_state['commit_sha']}")
+    console.print(f"Retries: {final_state['retry_count']} | Logs: {final_state['log_dir']}")
+    if final_state.get("report"):
+        console.print(final_state["report"])
+
+    if status != "passing":
+        raise typer.Exit(code=1)

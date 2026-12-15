@@ -337,8 +337,20 @@ def run_tests(
         junit_path = Path(tmp_dir) / "report.xml"
         cmd = build_test_command(config, root, junit_xml_path=junit_path)
 
+        python_paths = [str(root)]
+        for src_dir in config.source_dirs:
+            candidate = (root / src_dir).resolve()
+            if candidate.is_dir() and str(candidate) not in python_paths:
+                python_paths.append(str(candidate))
+        sub_env = os.environ.copy()
+        existing_pp = sub_env.get("PYTHONPATH", "")
+        sub_env["PYTHONPATH"] = os.pathsep.join(
+            [*python_paths, existing_pp] if existing_pp else python_paths
+        )
+
         popen_kwargs: dict[str, object] = {
             "cwd": str(root),
+            "env": sub_env,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "text": True,

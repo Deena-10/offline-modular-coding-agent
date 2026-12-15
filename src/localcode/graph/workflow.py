@@ -1,1 +1,174 @@
-"""LangGraph StateGraph wiring and routing functions (Phase 5)."""
+"""LangGraph StateGraph wiring and routing for Phase 5 module execution."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from langgraph.graph import END, START, StateGraph
+
+from localcode.config import LocalCodeConfig
+from localcode.git_ops import ensure_run_branch, is_git_repo
+from localcode.graph.nodes import (
+    coder_node,
+    finalizer_node,
+    fixer_node,
+    load_context_node,
+    test_runner_node,
+    tester_node,
+)
+from localcode.graph.state import AgentState
+from localcode.workspace import ModuleSpec, Workspace
+
+
+def route_after_coder(state: AgentState) -> str:
+    """Route after writing one production file."""
+    if state["status"] in {"needs_user", "failed"}:
+        return "finalizer"
+    if state.get("test_result") is not None:
+        return "fixer"
+    if state["pending_prod_files"]:
+        return "coder"
+    return "tester"
+
+
+def route_after_tester(state: AgentState) -> str:
+    """Route after generating the module's test file."""
+    if state["status"] in {"needs_user", "failed"}:
+        return "finalizer"
+    if state.get("test_result") is not None:
+        return "fixer"
+    return "test_runner"
+
+
+def route_after_test_runner(state: AgentState) -> str:
+    """Route after pytest execution: pass -> finalizer, retryable fail -> fixer, else finalizer."""
+    if state["status"] in {"passing", "needs_user", "failed"}:
+        return "finalizer"
+    return "fixer"
+
+
+def route_after_fixer(state: AgentState) -> str:
+    """Route after a fix attempt: abort to finalizer on error/missing dep, else re-run tests."""
+    if state["status"] in {"needs_user", "failed"}:
+        return "finalizer"
+    if state["pending_prod_files"]:
+        return "coder"
+    if not state.get("files_written") or state["test_file"] not in state["files_written"]:
+        return "tester"
+    return "test_runner"
+
+
+def build_module_graph() -> Any:
+    """Compile the Phase 5 LangGraph StateGraph (human spec as plan)."""
+    graph = StateGraph(AgentState)
+    graph.add_node("load_context", load_context_node)
+    graph.add_node("coder", coder_node)
+    graph.add_node("tester", tester_node)
+    graph.add_node("test_runner", test_runner_node)
+    graph.add_node("fixer", fixer_node)
+    graph.add_node("finalizer", finalizer_node)
+
+    graph.add_edge(START, "load_context")
+    graph.add_edge("load_context", "coder")
+    graph.add_conditional_edges(
+        "coder",
+        route_after_coder,
+        {
+            "coder": "coder",
+            "tester": "tester",
+            "fixer": "fixer",
+            "finalizer": "finalizer",
+        },
+    )
+    graph.add_conditional_edges(
+        "tester",
+        route_after_tester,
+        {
+            "test_runner": "test_runner",
+            "fixer": "fixer",
+            "finalizer": "finalizer",
+        },
+    )
+    graph.add_conditional_edges(
+        "test_runner",
+        route_after_test_runner,
+        {
+            "fixer": "fixer",
+            "finalizer": "finalizer",
+        },
+    )
+    graph.add_conditional_edges(
+        "fixer",
+        route_after_fixer,
+        {
+            "coder": "coder",
+            "tester": "tester",
+            "test_runner": "test_runner",
+            "finalizer": "finalizer",
+        },
+    )
+    graph.add_edge("finalizer", END)
+    return graph.compile()
+
+
+def run_module(
+    project_root: Path,
+    spec: ModuleSpec,
+    *,
+    client: Any,
+    app_config: LocalCodeConfig,
+    run_name: str | None = None,
+    confirm_callback: Callable[[str], bool] | None = None,
+    confirm_dirty: Callable[[str], bool] | None = None,
+) -> AgentState:
+    """Execute one module end-to-end inside project_root."""
+    root = project_root.resolve()
+    workspace = Workspace(root, app_config)
+    effective_run = run_name or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+
+    branch_name = ""
+    if is_git_repo(root):
+        branch_name = ensure_run_branch(root, effective_run, confirm_dirty=confirm_dirty)
+
+    initial_state: AgentState = {
+        "project_root": str(root),
+        "module_id": spec.module_id,
+        "module_spec": spec.model_dump(),
+        "plan": None,
+        "files_written": [],
+        "current_file": None,
+        "test_result": None,
+        "error_history": [],
+        "retry_count": 0,
+        "review_done": False,
+        "status": "running",
+        "report": "",
+        "run_name": effective_run,
+        "log_dir": "",
+        "step_counter": 0,
+        "pending_prod_files": [],
+        "test_file": "",
+        "written_signatures": {},
+        "fix_history": [],
+        "escalated": False,
+        "branch_name": branch_name,
+        "commit_sha": "",
+    }
+
+    compiled = build_module_graph()
+    final_state: AgentState = compiled.invoke(
+        initial_state,
+        config={
+            "configurable": {
+                "client": client,
+                "app_config": app_config,
+                "workspace": workspace,
+                "confirm_callback": confirm_callback,
+            },
+            "recursion_limit": 50,
+        },
+    )
+    return final_state
