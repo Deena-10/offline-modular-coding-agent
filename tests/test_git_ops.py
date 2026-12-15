@@ -87,3 +87,18 @@ def test_branch_creation_commit_and_rollback_preserves_agent_dir(tmp_path: Path)
     # Switching back to existing run branch works
     _git(repo, "checkout", "-")
     assert ensure_run_branch(repo, "2026-12-15") == "agent/2026-12-15"
+
+
+def test_rollback_never_runs_git_clean_on_master_or_main(tmp_path: Path) -> None:
+    repo = _create_scratch_repo(tmp_path)
+    _git(repo, "branch", "-M", "main")
+    untracked = repo / "user_notes.txt"
+    untracked.write_text("do not delete me\n", encoding="utf-8")
+
+    # Modify tracked file to verify reset --hard still runs while git clean is skipped
+    (repo / "README.md").write_text("dirty edit\n", encoding="utf-8")
+
+    rollback_to_commit(repo, "HEAD", clean_untracked=True)
+    assert (repo / "README.md").read_text(encoding="utf-8") == "init\n"
+    assert untracked.exists()
+    assert untracked.read_text(encoding="utf-8") == "do not delete me\n"

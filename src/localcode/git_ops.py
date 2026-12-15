@@ -132,10 +132,11 @@ def rollback_to_commit(
     *,
     clean_untracked: bool = True,
 ) -> str:
-    """Reset working tree to commit_sha (or HEAD), keeping gitignored .agent/ intact."""
+    """Reset working tree to commit_sha (or HEAD); git clean only runs on agent/* branches."""
+    branch = current_branch(project_root)
     target = commit_sha.strip() if commit_sha else "HEAD"
     _run_git(project_root, ["reset", "--hard", target])
-    if clean_untracked:
+    if clean_untracked and branch.startswith("agent/") and branch not in {"master", "main"}:
         # -fd removes untracked non-ignored files without touching .gitignore'd .agent/
         _run_git(project_root, ["clean", "-fd"])
     return get_head_commit(project_root)
