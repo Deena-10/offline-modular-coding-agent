@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import typer
@@ -15,6 +16,7 @@ from rich.table import Table
 from localcode import __version__
 from localcode.config import LocalCodeConfig, load_config
 from localcode.llm.client import OllamaClient, OllamaError, RunningModelInfo
+from localcode.workspace import init_project
 
 app = typer.Typer(
     name="localcode",
@@ -196,16 +198,8 @@ def main(
         raise typer.Exit()
 
 
-@app.command()
-def check(
-    skip_prompt: bool = typer.Option(
-        False,
-        "--skip-prompt",
-        help="Skip sending a live prompt and structured-output probe to Ollama.",
-    ),
-) -> None:
-    """Verify Ollama is running, model exists, env vars are set, and model fits 100% on GPU."""
-    config: LocalCodeConfig = load_config()
+def _run_hardware_check(config: LocalCodeConfig, *, skip_prompt: bool) -> tuple[Table, bool]:
+    """Run hardware/Ollama checks and return (Rich table, all_ok)."""
     table = Table(title="localcode hardware & runtime check")
     table.add_column("Check", style="bold")
     table.add_column("Status")
@@ -213,14 +207,12 @@ def check(
 
     all_ok = True
 
-    # 1. Environment variables
     for env_res in inspect_ollama_env():
         status_text = "[green]PASS[/green]" if env_res.passed else "[red]FAIL[/red]"
         if not env_res.passed:
             all_ok = False
         table.add_row(f"Env: {env_res.name}", status_text, env_res.detail)
 
-    # 2. Ollama reachability, model presence, live prompt + GPU check, structured output
     with OllamaClient(config) as client:
         ollama_up = False
         try:
@@ -267,7 +259,6 @@ def check(
                 all_ok = False
                 table.add_row(f"Test prompt (num_ctx={config.num_ctx})", "[red]FAIL[/red]", str(exc))
 
-            # Inspect /api/ps after prompt so the model is loaded
             try:
                 running = client.get_running_models()
                 match = _find_running_model(running, config.model)
@@ -281,7 +272,6 @@ def check(
                 all_ok = False
                 table.add_row("GPU allocation (/api/ps)", "[red]FAIL[/red]", str(exc))
 
-            # Trivial Pydantic structured output check
             try:
                 probe = client.chat_structured(
                     [
@@ -317,6 +307,67 @@ def check(
                 all_ok = False
                 table.add_row("GPU allocation (/api/ps)", "[red]FAIL[/red]", str(exc))
 
+    return table, all_ok
+
+
+@app.command()
+def check(
+    skip_prompt: bool = typer.Option(
+        False,
+        "--skip-prompt",
+        help="Skip sending a live prompt and structured-output probe to Ollama.",
+    ),
+) -> None:
+    """Verify Ollama is running, model exists, env vars are set, and model fits on GPU."""
+    config: LocalCodeConfig = load_config()
+    table, all_ok = _run_hardware_check(config, skip_prompt=skip_prompt)
     console.print(table)
     if not all_ok:
         raise typer.Exit(code=1)
+
+
+@app.command()
+def init(
+    gitignore: bool = typer.Option(
+        True,
+        "--gitignore/--no-gitignore",
+        help="Add .agent/ to the project's .gitignore.",
+    ),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Overwrite existing .agent/ template files.",
+    ),
+    skip_check: bool = typer.Option(
+        False,
+        "--skip-check",
+        help="Skip running the hardware check after creating .agent/.",
+    ),
+    prompt_check: bool = typer.Option(
+        False,
+        "--prompt-check",
+        help="Include a live prompt and GPU check during init.",
+    ),
+) -> None:
+    """Initialize .agent/ templates in the current working directory."""
+    result = init_project(Path.cwd(), add_gitignore=gitignore, force=force)
+    deps_label = ", ".join(result.dependency_files) if result.dependency_files else "none"
+    console.print(f"[green]Initialized[/green] {result.agent_dir}")
+    console.print(f"Detected language: [bold]{result.language}[/bold] | Dependency files: {deps_label}")
+    if result.created_files:
+        for path in result.created_files:
+            console.print(f"  created: {path.relative_to(result.project_root)}")
+    else:
+        console.print("  (existing .agent/ template files kept; pass --force to overwrite)")
+    if result.gitignore_updated:
+        console.print("  updated: .gitignore (added .agent/)")
+
+    if not skip_check:
+        config = load_config(result.project_root)
+        table, all_ok = _run_hardware_check(config, skip_prompt=not prompt_check)
+        console.print(table)
+        if not all_ok:
+            console.print(
+                "[yellow]Warning:[/yellow] Hardware check reported issues. "
+                "Fix them and run `localcode check` before running modules."
+            )
