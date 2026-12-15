@@ -1,1 +1,141 @@
-"""Git branch per run, commit, and rollback operations (Phase 3)."""
+"""Git operations: branch per run, dirty-tree check, module commits, and rollback."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+_BRANCH_SAFE_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+
+class GitError(RuntimeError):
+    """Raised when a git command fails or repository state is invalid."""
+
+
+class DirtyWorkingTreeError(GitError):
+    """Raised when starting a run on a dirty working tree without user confirmation."""
+
+
+def _run_git(
+    project_root: Path,
+    args: Sequence[str],
+    *,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    root = project_root.resolve()
+    result = subprocess.run(
+        ["git", *args],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        shell=False,
+    )
+    if check and result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
+        raise GitError(f"git {' '.join(args)} failed: {detail}")
+    return result
+
+
+def is_git_repo(project_root: Path) -> bool:
+    """Return True if project_root is inside a git working tree."""
+    res = _run_git(project_root, ["rev-parse", "--is-inside-work-tree"], check=False)
+    return res.returncode == 0 and res.stdout.strip() == "true"
+
+
+def is_dirty(project_root: Path) -> bool:
+    """Return True if the working tree has uncommitted or untracked non-ignored changes."""
+    res = _run_git(project_root, ["status", "--porcelain"])
+    return bool(res.stdout.strip())
+
+
+def current_branch(project_root: Path) -> str:
+    """Return the current branch name."""
+    res = _run_git(project_root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    return res.stdout.strip()
+
+
+def get_head_commit(project_root: Path) -> str:
+    """Return the current HEAD commit SHA."""
+    res = _run_git(project_root, ["rev-parse", "HEAD"])
+    return res.stdout.strip()
+
+
+def _normalize_run_branch(run_name: str) -> str:
+    cleaned = run_name.strip()
+    if not cleaned or ".." in cleaned or not _BRANCH_SAFE_RE.match(cleaned):
+        raise GitError(f"Invalid run branch name: {run_name!r}")
+    if cleaned.startswith("agent/"):
+        return cleaned
+    return f"agent/{cleaned}"
+
+
+def ensure_run_branch(
+    project_root: Path,
+    run_name: str,
+    *,
+    confirm_dirty: Callable[[str], bool] | None = None,
+) -> str:
+    """Create or switch to agent/<run-name>, refusing dirty trees unless confirmed."""
+    if not is_git_repo(project_root):
+        raise GitError(f"Not a git repository: {project_root.resolve()}")
+
+    if is_dirty(project_root):
+        reason = "Git working tree has uncommitted changes."
+        if confirm_dirty is None or not confirm_dirty(reason):
+            raise DirtyWorkingTreeError(f"{reason} Commit/stash changes or confirm to proceed.")
+
+    branch = _normalize_run_branch(run_name)
+    exists = _run_git(
+        project_root,
+        ["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+        check=False,
+    )
+    if exists.returncode == 0:
+        _run_git(project_root, ["checkout", branch])
+    else:
+        _run_git(project_root, ["checkout", "-b", branch])
+
+    return branch
+
+
+def commit_module(
+    project_root: Path,
+    module_id: str,
+    *,
+    paths: Sequence[Path | str] | None = None,
+) -> str:
+    """Stage changes and commit with message `agent: module <module_id>`."""
+    if not module_id.strip():
+        raise GitError("module_id must not be empty.")
+
+    if paths:
+        str_paths = [str(p) for p in paths]
+        _run_git(project_root, ["add", "--", *str_paths])
+    else:
+        _run_git(project_root, ["add", "-A"])
+
+    diff_check = _run_git(project_root, ["diff", "--cached", "--quiet"], check=False)
+    if diff_check.returncode == 0:
+        raise GitError(f"No staged changes to commit for module {module_id}.")
+
+    _run_git(project_root, ["commit", "-m", f"agent: module {module_id}"])
+    return get_head_commit(project_root)
+
+
+def rollback_to_commit(
+    project_root: Path,
+    commit_sha: str | None = None,
+    *,
+    clean_untracked: bool = True,
+) -> str:
+    """Reset working tree to commit_sha (or HEAD), keeping gitignored .agent/ intact."""
+    target = commit_sha.strip() if commit_sha else "HEAD"
+    _run_git(project_root, ["reset", "--hard", target])
+    if clean_untracked:
+        # -fd removes untracked non-ignored files without touching .gitignore'd .agent/
+        _run_git(project_root, ["clean", "-fd"])
+    return get_head_commit(project_root)
