@@ -295,3 +295,133 @@ def test_workflow_undeclared_import_marks_needs_user(tmp_path: Path) -> None:
     assert final_state["status"] == "needs_user"
     assert "imaginary_uninstalled_pkg" in final_state["report"]
     assert load_status(tmp_path)["modules"]["01_dep"]["status"] == "needs_user"
+
+
+def test_workflow_pretest_undefined_name_goes_to_fixer_and_noop_retried(tmp_path: Path) -> None:
+    init_project(tmp_path, add_gitignore=False)
+    spec_path = tmp_path / ".agent" / "modules" / "01_clock.md"
+    spec_path.write_text(
+        "# Module: Clock\n"
+        "## Goal\nReturn current timestamp.\n"
+        "## Files\n"
+        "- create: src/clock.py\n"
+        "- tests: tests/test_clock.py\n"
+        "## Allowed imports\n- time\n"
+        "## Interfaces\n- def now() -> float\n"
+        "## Depends on\n- (none)\n"
+        "## Acceptance criteria\n- now returns a float\n",
+        encoding="utf-8",
+    )
+    spec = parse_module_spec(spec_path)
+    fixer_prompts: list[str] = []
+
+    def handler(messages: list[dict[str, str]], _meta: dict[str, Any]) -> str:
+        usr_msg = messages[-1]["content"]
+        if "TARGET FILE TO WRITE: src/clock.py" in usr_msg:
+            return "```python\ndef now() -> float:\n    return time.monotonic()\n```"
+        if "TARGET TEST FILE: tests/test_clock.py" in usr_msg:
+            return "```python\nfrom clock import now\ndef test_now():\n    assert isinstance(now(), float)\n```"
+        if "DEFAULT TARGET FILE TO PATCH: src/clock.py" in usr_msg:
+            fixer_prompts.append(usr_msg)
+            # First format attempt emits a no-op patch -> must be rejected!
+            return (
+                "<<<<<<< SEARCH\n"
+                "def now() -> float:\n"
+                "=======\n"
+                "def now() -> float:\n"
+                ">>>>>>> REPLACE"
+            )
+        if "No-op patch" in usr_msg:
+            return (
+                "<<<<<<< SEARCH\n"
+                "def now() -> float:\n"
+                "=======\n"
+                "import time\n\ndef now() -> float:\n"
+                ">>>>>>> REPLACE"
+            )
+        raise AssertionError(f"Unexpected prompt: {usr_msg[:120]}")
+
+    client = FakeLLMClient(handler)
+    final_state = run_module(tmp_path, spec, client=client, app_config=LocalCodeConfig(), run_name="undef-run")
+    assert final_state["status"] == "passing"
+    assert len(fixer_prompts) == 1
+    assert "NameError: name 'time' is not defined" in fixer_prompts[0]
+
+
+def test_workflow_test_edit_guard_allows_one_valid_edit_and_blocks_second(tmp_path: Path) -> None:
+    init_project(tmp_path, add_gitignore=False)
+    spec_path = tmp_path / ".agent" / "modules" / "01_double.md"
+    spec_path.write_text(
+        "# Module: Double\n"
+        "## Goal\nDouble an integer.\n"
+        "## Files\n"
+        "- create: src/double.py\n"
+        "- tests: tests/test_double.py\n"
+        "## Allowed imports\n- typing\n"
+        "## Interfaces\n- def double(x: int) -> int\n"
+        "## Depends on\n- (none)\n"
+        "## Acceptance criteria\n- double(3) returns 6\n",
+        encoding="utf-8",
+    )
+    spec = parse_module_spec(spec_path)
+    attempt = 0
+
+    def handler(messages: list[dict[str, str]], _meta: dict[str, Any]) -> str:
+        nonlocal attempt
+        usr_msg = messages[-1]["content"]
+        if "TARGET FILE TO WRITE: src/double.py" in usr_msg:
+            return "```python\ndef double(x: int) -> int:\n    return x * 2\n```"
+        if "TARGET TEST FILE: tests/test_double.py" in usr_msg:
+            return (
+                "```python\n"
+                "from double import double\n"
+                "def test_double():\n"
+                "    assert double(3) == 999\n"  # contradicts spec
+                "    assert double(0) == 111\n"  # still wrong after 1st edit
+                "```"
+            )
+        if "Patch rejected:" in usr_msg:
+            # Fallback to fixing production or valid test edit depending on which attempt
+            if "Test edit limit" in usr_msg:
+                return "<<<<<<< SEARCH\n    return x * 2\n=======\n    return x * 2 + 1\n>>>>>>> REPLACE"
+            return (
+                "FILE: tests/test_double.py\n"
+                "<<<<<<< SEARCH\n"
+                "    assert double(3) == 999\n"
+                "=======\n"
+                "    assert double(3) == 6\n"
+                ">>>>>>> REPLACE"
+            )
+        if "DEFAULT TARGET FILE TO PATCH:" in usr_msg or "DEFAULT TARGET FILE TO REGENERATE:" in usr_msg:
+            attempt += 1
+            if attempt == 1:
+                # Try trivializing test first -> must be rejected by validate_test_edit!
+                return (
+                    "FILE: tests/test_double.py\n"
+                    "<<<<<<< SEARCH\n"
+                    "    assert double(3) == 999\n"
+                    "=======\n"
+                    "    assert True\n"
+                    ">>>>>>> REPLACE"
+                )
+            # Second fix attempt tries editing test file again -> blocked by 1-per-module limit!
+            return (
+                "FILE: tests/test_double.py\n"
+                "<<<<<<< SEARCH\n"
+                "    assert double(0) == 111\n"
+                "=======\n"
+                "    assert double(0) == 0\n"
+                ">>>>>>> REPLACE"
+            )
+        raise AssertionError(f"Unexpected prompt: {usr_msg[:120]}")
+
+    client = FakeLLMClient(handler)
+    cfg = LocalCodeConfig(max_fix_retries=2)
+    final_state = run_module(tmp_path, spec, client=client, app_config=cfg, run_name="guard-run")
+
+    assert final_state["test_edited"] is True
+    assert final_state["test_edit_count"] == 1
+    log_dir = tmp_path / ".agent" / "logs" / "guard-run" / "01_double"
+    test_edit_logs = list(log_dir.glob("*_test_edit.txt"))
+    assert len(test_edit_logs) == 1
+    assert "assert double(3) == 6" in test_edit_logs[0].read_text(encoding="utf-8")

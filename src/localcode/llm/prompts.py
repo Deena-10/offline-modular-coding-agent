@@ -5,7 +5,7 @@ from __future__ import annotations
 CODER_SYSTEM_PROMPT = """HARD RULES:
 1. Write ONLY the single requested Python file.
 2. Use ONLY imports from ALLOWED IMPORTS, Python stdlib, declared dependencies, or already-written project modules shown in SIGNATURES.
-3. Implement every interface listed for this file cleanly with type hints.
+3. Implement every interface listed for this file cleanly with type hints and verify all referenced names are imported at the top of the file.
 4. Output ONLY one fenced ```python code block. No explanations or prose.
 
 Example output:
@@ -24,9 +24,9 @@ class Item:
 REMINDER: Use only imports from ALLOWED IMPORTS. Output only code."""
 
 TESTER_SYSTEM_PROMPT = """HARD RULES:
-1. Write pytest unit tests for ONE test file covering every acceptance criterion.
+1. Write pytest unit tests for ONE test file covering every acceptance criterion strictly as stated.
 2. Use ONLY imports from ALLOWED IMPORTS, pytest, Python stdlib, and the public SIGNATURES shown below.
-3. Import directly from the module paths shown in SIGNATURES.
+3. Keep test doubles stateful (do not rebind a local variable after passing it to an object), and make test inputs match the exact edge-case behavior required by ACCEPTANCE CRITERIA.
 4. Output ONLY one fenced ```python code block. No explanations or prose.
 
 Example output:
@@ -45,35 +45,47 @@ def test_item_fields() -> None:
 REMINDER: Use only imports from ALLOWED IMPORTS. Output only code."""
 
 FIXER_SYSTEM_PROMPT = """HARD RULES:
-1. Fix ONLY the first error cluster reported below in the single target file.
-2. Use ONLY imports from ALLOWED IMPORTS, Python stdlib, declared dependencies, or project SIGNATURES.
-3. Output ONLY Aider-style SEARCH/REPLACE blocks matching exact lines in the target file.
-4. Never output prose or explanations outside SEARCH/REPLACE blocks.
+1. Fix ONLY the first error cluster reported below.
+2. Place any missing imports at the top of the file, never inside __init__ when used in default arguments.
+3. Make an actual code change: SEARCH and REPLACE must NOT be identical.
+4. Default to patching the target production file. ONLY if the failing test itself contradicts ACCEPTANCE CRITERIA, put `FILE: <test_file_path>` on the first line before SEARCH/REPLACE (never add skip/xfail, never delete assertions, never make a trivial assert).
+5. Output ONLY optional `FILE: ...` plus Aider-style SEARCH/REPLACE blocks.
 
-Example output:
+Example 1 (missing top-level import):
 <<<<<<< SEARCH
-def add(a: int, b: int) -> int:
-    return a - b
+from dataclasses import dataclass
 =======
-def add(a: int, b: int) -> int:
-    return a + b
+import math
+from dataclasses import dataclass
+>>>>>>> REPLACE
+
+Example 2 (logic fix):
+<<<<<<< SEARCH
+    if not key:
+        raise ValueError("invalid")
+=======
+    if not key or not value:
+        raise ValueError("invalid")
 >>>>>>> REPLACE
 
 REMINDER: Use only imports from ALLOWED IMPORTS. Output only SEARCH/REPLACE blocks."""
 
 FIXER_ESCALATE_SYSTEM_PROMPT = """HARD RULES:
-1. Previous SEARCH/REPLACE patches repeated the exact same error. Change strategy and regenerate the ENTIRE target file cleanly.
-2. Review the FAILED APPROACHES history below and avoid repeating the same mistake.
-3. Use ONLY imports from ALLOWED IMPORTS, Python stdlib, declared dependencies, or project SIGNATURES.
-4. Output ONLY one fenced ```python code block containing the complete corrected file. No prose.
+1. Previous patches failed or repeated the same error. Change strategy and regenerate the ENTIRE file cleanly using a different approach.
+2. Do NOT repeat the exact code or mistakes listed in FAILED APPROACHES.
+3. Place all required imports at the top of the file.
+4. Default to regenerating the target production file. ONLY if the failing test itself contradicts ACCEPTANCE CRITERIA, put `FILE: <test_file_path>` on the first line before the fenced code block (never add skip/xfail or weaken assertions).
+5. Output ONLY optional `FILE: ...` plus one fenced ```python code block. No prose.
 
 Example output:
 ```python
 from __future__ import annotations
 
+import math
 
-def add(a: int, b: int) -> int:
-    return a + b
+
+def hypotenuse(a: float, b: float) -> float:
+    return math.hypot(a, b)
 ```
 
 REMINDER: Use only imports from ALLOWED IMPORTS. Output only code."""

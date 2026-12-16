@@ -10,7 +10,10 @@ from localcode.config import LocalCodeConfig
 from localcode.patcher import (
     PatchApplyError,
     PatchFormatError,
+    PatchNoOpError,
+    TestEditRejectedError,
     apply_search_replace,
+    validate_test_edit,
     write_whole_file,
 )
 from localcode.workspace import Workspace, init_project
@@ -194,3 +197,55 @@ def test_write_whole_file_from_fenced_response(tmp_path: Path) -> None:
 
     with pytest.raises(PatchFormatError):
         write_whole_file(ws, "src/bad.py", "no fences here", from_fenced_response=True)
+
+
+def test_patcher_rejects_noop_patch_and_regeneration(tmp_path: Path) -> None:
+    init_project(tmp_path, add_gitignore=False)
+    ws = Workspace(tmp_path, LocalCodeConfig())
+    _write_raw_bytes(tmp_path / "src" / "noop.py", b"x = 1\n")
+
+    noop_patch = "<<<<<<< SEARCH\nx = 1\n=======\nx = 1\n>>>>>>> REPLACE\n"
+    with pytest.raises(PatchNoOpError):
+        apply_search_replace(ws, "src/noop.py", noop_patch)
+
+    with pytest.raises(PatchNoOpError):
+        write_whole_file(ws, "src/noop.py", "x = 1\n", reject_noop=True)
+
+
+def test_validate_test_edit_guards() -> None:
+    orig = (
+        "import pytest\n"
+        "def test_a():\n"
+        "    assert 1 + 1 == 3\n"
+        "def test_b():\n"
+        "    with pytest.raises(ValueError):\n"
+        "        int('bad')\n"
+    )
+    # Valid replacement keeping assertion count and non-trivial check
+    valid = (
+        "import pytest\n"
+        "def test_a():\n"
+        "    assert 1 + 1 == 2\n"
+        "def test_b():\n"
+        "    with pytest.raises(ValueError):\n"
+        "        int('bad')\n"
+    )
+    validate_test_edit(orig, valid)
+
+    # Rejects skip / xfail
+    with pytest.raises(TestEditRejectedError, match="skip"):
+        validate_test_edit(orig, valid.replace("def test_a():", "@pytest.mark.skip\ndef test_a():"))
+    with pytest.raises(TestEditRejectedError, match="skip"):
+        validate_test_edit(orig, valid.replace("def test_a():", "@pytest.mark.xfail\ndef test_a():"))
+    with pytest.raises(TestEditRejectedError, match="skip"):
+        validate_test_edit(orig, valid.replace("assert 1 + 1 == 2", "pytest.skip('x')\n    assert 1 + 1 == 2"))
+
+    # Rejects deleting assertions
+    with pytest.raises(TestEditRejectedError, match="no assertions|assertions decreased"):
+        validate_test_edit(orig, orig.replace("assert 1 + 1 == 3", "pass"))
+
+    # Rejects trivial pass assertions
+    with pytest.raises(TestEditRejectedError, match="trivial"):
+        validate_test_edit(orig, orig.replace("assert 1 + 1 == 3", "assert True"))
+    with pytest.raises(TestEditRejectedError, match="trivial"):
+        validate_test_edit(orig, orig.replace("assert 1 + 1 == 3", "assert 1 == 1"))

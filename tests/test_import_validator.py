@@ -5,7 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from localcode.import_validator import validate_planned_imports, validate_python_imports
+from localcode.import_validator import (
+    find_undefined_names,
+    validate_planned_imports,
+    validate_python_imports,
+)
 from localcode.workspace import init_project
 
 
@@ -127,3 +131,40 @@ def test_validate_planned_imports(tmp_path: Path) -> None:
     res = validate_planned_imports(["dataclasses", "unknown_xyz"], tmp_path)
     assert res.valid is False
     assert res.missing_dependencies == ["unknown_xyz"]
+
+
+def test_find_undefined_names_catches_missing_imports_without_false_positives() -> None:
+    bad_default_arg = (
+        "from __future__ import annotations\n"
+        "from typing import Callable\n"
+        "class Box:\n"
+        "    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:\n"
+        "        self.clock = clock\n"
+    )
+    findings = find_undefined_names(bad_default_arg)
+    assert len(findings) == 1
+    assert findings[0].name == "time"
+    assert findings[0].line == 4
+
+    bad_body = (
+        "def run() -> None:\n"
+        "    sleep(0.1)\n"
+    )
+    findings_body = find_undefined_names(bad_body)
+    assert len(findings_body) == 1
+    assert findings_body[0].name == "sleep"
+
+    valid_code = (
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n\n"
+        "@dataclass\n"
+        "class Node:\n"
+        "    value: int\n"
+        "    nxt: Node | None = None\n\n"
+        "def make(n: int) -> list[int]:\n"
+        "    items = [i * 2 for i in range(n) if i > 0]\n"
+        "    return helper(items)\n\n"
+        "def helper(xs: list[int]) -> list[int]:\n"
+        "    return xs\n"
+    )
+    assert find_undefined_names(valid_code) == []

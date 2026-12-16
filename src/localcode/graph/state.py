@@ -30,5 +30,8 @@ class AgentState(TypedDict):
     written_signatures: dict[str, dict[str, Any]]
     fix_history: list[str]
     escalated: bool
+    test_edit_count: int
+    test_edited: bool
+    last_failure_reason: str
     branch_name: str
     commit_sha: str

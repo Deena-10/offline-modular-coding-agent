@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import difflib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -25,7 +27,12 @@ from localcode.config import LocalCodeConfig
 from localcode.deps_parser import parse_project_dependencies
 from localcode.git_ops import commit_module, is_git_repo
 from localcode.graph.state import AgentState
-from localcode.import_validator import ImportValidationResult, validate_python_imports
+from localcode.import_validator import (
+    ImportValidationResult,
+    UndefinedNameInfo,
+    find_undefined_names,
+    validate_python_imports,
+)
 from localcode.llm.client import OllamaError
 from localcode.llm.prompts import (
     CODER_SYSTEM_PROMPT,
@@ -35,8 +42,14 @@ from localcode.llm.prompts import (
 )
 from localcode.patcher import (
     PatchError,
+    PatchNoOpError,
+    TestEditRejectedError,
+    apply_blocks_to_text,
     apply_search_replace,
     extract_code_block,
+    parse_file_header,
+    parse_search_replace_blocks,
+    validate_test_edit,
     write_whole_file,
 )
 from localcode.symbol_indexer import (
@@ -99,6 +112,7 @@ def _call_llm_with_log(
 def _validation_to_test_result(
     rel_path: str,
     val: ImportValidationResult,
+    undefined_names: list[UndefinedNameInfo] | None = None,
 ) -> dict[str, Any]:
     errors: list[ErrorItem] = []
     if val.syntax_error is not None:
@@ -117,6 +131,14 @@ def _validation_to_test_result(
                 message=viol.message,
             )
         )
+    for undef in undefined_names or []:
+        errors.append(
+            ErrorItem(
+                file=rel_path,
+                line=undef.line,
+                message=undef.message,
+            )
+        )
     err_hash = compute_error_hash("syntax", errors)
     return TestResult(
         passed=False,
@@ -126,6 +148,46 @@ def _validation_to_test_result(
         duration=0.0,
         error_hash=err_hash,
     ).model_dump()
+
+
+def _extract_failing_test_function(
+    project_root: Path,
+    test_paths: list[str],
+    first_err: dict[str, Any],
+) -> str:
+    """Extract the full source lines of the failing test function via ast."""
+    err_file = str(first_err.get("file", "")).replace("\\", "/")
+    target_test = err_file if err_file in test_paths else (test_paths[0] if test_paths else "")
+    if not target_test:
+        return ""
+    resolved = resolve_in_jail(project_root, target_test)
+    if not resolved.is_file():
+        return ""
+
+    source = resolved.read_text(encoding="utf-8")
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return _extract_code_snippet(resolved, first_err.get("line"))
+
+    raw_test_name = str(first_err.get("test_name") or "")
+    func_short = raw_test_name.split("::")[-1].split("[")[0]
+    err_line = first_err.get("line")
+
+    lines = source.splitlines()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            matches_name = bool(func_short and node.name == func_short)
+            matches_line = bool(
+                isinstance(err_line, int)
+                and node.lineno <= err_line <= (node.end_lineno or node.lineno)
+            )
+            if matches_name or matches_line:
+                end = node.end_lineno or len(lines)
+                numbered = [f"{i}: {lines[i - 1]}" for i in range(node.lineno, end + 1)]
+                return f"# {target_test}\n" + "\n".join(numbered)
+
+    return f"# {target_test}\n" + _extract_code_snippet(resolved, err_line)
 
 
 def _format_deps_and_allowed(spec: ModuleSpec, project_root: Path) -> str:
@@ -194,6 +256,9 @@ def load_context_node(state: AgentState, config: RunnableConfig) -> dict[str, An
         "fix_history": [],
         "retry_count": 0,
         "escalated": False,
+        "test_edit_count": 0,
+        "test_edited": False,
+        "last_failure_reason": "",
         "status": "running",
         "log_dir": str(log_dir),
         "step_counter": 0,
@@ -319,14 +384,16 @@ def coder_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
             "written_signatures": written_sigs,
             "step_counter": step,
             "status": "needs_user",
+            "last_failure_reason": "import_error",
             "report": (
                 f"Undeclared or missing dependencies in {rel_path}: "
                 f"{', '.join(val.missing_dependencies)}"
             ),
         }
 
-    if not val.valid:
-        tr = _validation_to_test_result(rel_path, val)
+    undef_names = find_undefined_names(code) if val.syntax_error is None else []
+    if not val.valid or undef_names:
+        tr = _validation_to_test_result(rel_path, val, undef_names)
         return {
             "files_written": files_written,
             "current_file": rel_path,
@@ -334,6 +401,7 @@ def coder_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
             "written_signatures": written_sigs,
             "test_result": tr,
             "error_history": [*state["error_history"], tr["error_hash"]],
+            "last_failure_reason": "import_error" if not val.valid else "bad_code",
             "step_counter": step,
         }
 
@@ -445,15 +513,18 @@ def tester_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
             "current_file": test_file,
             "step_counter": step,
             "status": "needs_user",
+            "last_failure_reason": "import_error",
             "report": f"Undeclared dependencies in {test_file}: {', '.join(val.missing_dependencies)}",
         }
-    if not val.valid:
-        tr = _validation_to_test_result(test_file, val)
+    undef_names = find_undefined_names(code) if val.syntax_error is None else []
+    if not val.valid or undef_names:
+        tr = _validation_to_test_result(test_file, val, undef_names)
         return {
             "files_written": files_written,
             "current_file": test_file,
             "test_result": tr,
             "error_history": [*state["error_history"], tr["error_hash"]],
+            "last_failure_reason": "import_error" if not val.valid else "bad_test",
             "step_counter": step,
         }
 
@@ -488,15 +559,37 @@ def test_runner_node(state: AgentState, config: RunnableConfig) -> dict[str, Any
             "test_result": result.model_dump(),
             "step_counter": step,
             "status": "passing",
+            "last_failure_reason": "",
             "report": f"Module {state['module_id']} passed in {result.duration:.2f}s (retries: {state['retry_count']}).",
         }
 
     first_msg = result.errors[0].message if result.errors else result.category
+    first_file = result.errors[0].file.replace("\\", "/") if result.errors else ""
+    spec = ModuleSpec.model_validate(state["module_spec"])
+    test_paths = {tf.path for tf in spec.test_files}
+    prod_paths = {pf.path for pf in spec.production_files}
+
+    if result.category == "timeout":
+        reason = "timeout"
+    elif result.category == "environment":
+        reason = "import_error" if "No module named" in first_msg else "bad_code"
+    elif result.category == "syntax":
+        reason = "import_error"
+    elif first_file in prod_paths:
+        reason = "bad_code"
+    elif first_file in test_paths and any(
+        tok in first_msg for tok in ("NameError", "AttributeError", "TypeError", "SyntaxError")
+    ):
+        reason = "bad_test"
+    else:
+        reason = "bad_code"
+
     if result.category == "environment":
         return {
             "test_result": result.model_dump(),
             "step_counter": step,
             "status": "needs_user",
+            "last_failure_reason": reason,
             "report": f"Environment error: {first_msg}",
         }
 
@@ -507,6 +600,7 @@ def test_runner_node(state: AgentState, config: RunnableConfig) -> dict[str, Any
             "error_history": new_history,
             "step_counter": step,
             "status": "failed",
+            "last_failure_reason": reason,
             "report": (
                 f"Module {state['module_id']} failed after {state['retry_count']} fix attempts. "
                 f"Last error ({result.category}): {first_msg}"
@@ -517,8 +611,63 @@ def test_runner_node(state: AgentState, config: RunnableConfig) -> dict[str, Any
         "test_result": result.model_dump(),
         "error_history": new_history,
         "step_counter": step,
+        "last_failure_reason": reason,
         "status": "running",
     }
+
+
+def _apply_fixer_patch(
+    workspace: Workspace,
+    chosen_rel: str,
+    patch_body: str,
+    *,
+    is_escalate: bool,
+    is_test_target: bool,
+    test_edit_count: int,
+    snapshot_tag: str,
+    confirm_cb: Callable[[str], bool] | None,
+) -> tuple[str, str]:
+    """Validate and apply a Fixer patch or whole-file regeneration, enforcing guards."""
+    if is_test_target and test_edit_count >= 1:
+        raise TestEditRejectedError(
+            "Test edit limit (1 per module) already reached; fix the production file instead."
+        )
+
+    resolved = workspace.resolve(chosen_rel)
+    existing = resolved.read_text(encoding="utf-8") if resolved.is_file() else ""
+
+    if is_escalate:
+        candidate = extract_code_block(patch_body)
+        if existing and candidate.replace("\r\n", "\n").strip() == existing.replace("\r\n", "\n").strip():
+            raise PatchNoOpError("No-op regeneration: output code is identical to the existing file.")
+        if is_test_target:
+            validate_test_edit(existing, candidate)
+        write_whole_file(
+            workspace,
+            chosen_rel,
+            candidate,
+            from_fenced_response=False,
+            snapshot_tag=snapshot_tag,
+            confirm_callback=confirm_cb,
+            reject_noop=True,
+        )
+        return existing, candidate
+
+    blocks = parse_search_replace_blocks(patch_body)
+    candidate, _ = apply_blocks_to_text(existing, blocks)
+    if candidate == existing:
+        raise PatchNoOpError("No-op patch: replacement produced code identical to the existing file.")
+    if is_test_target:
+        validate_test_edit(existing, candidate)
+    apply_search_replace(
+        workspace,
+        chosen_rel,
+        patch_body,
+        snapshot_tag=snapshot_tag,
+        confirm_callback=confirm_cb,
+        reject_noop=True,
+    )
+    return existing, candidate
 
 
 def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
@@ -534,6 +683,10 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     same_error_twice = len(error_history) >= 2 and error_history[-1] == error_history[-2]
     escalate = same_error_twice
 
+    prod_paths = [pf.path for pf in spec.production_files]
+    test_paths = [tf.path for tf in spec.test_files]
+    allowed_targets = [*prod_paths, *test_paths]
+
     test_res = state.get("test_result") or {}
     errors = test_res.get("errors") or []
     first_err = errors[0] if errors else {"file": "", "line": None, "message": test_res.get("raw_tail", "Unknown error")}
@@ -543,7 +696,15 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     err_line = first_err.get("line") if str(first_err.get("file", "")).replace("\\", "/") == target_rel else None
     snippet = _extract_code_snippet(target_resolved, err_line)
     full_file = target_resolved.read_text(encoding="utf-8") if target_resolved.is_file() else ""
+    failing_test_body = _extract_failing_test_function(root, test_paths, first_err)
     sigs_text = format_signatures_for_prompt(state.get("written_signatures", {}))
+    acceptance_text = "\n".join(f"- {c}" for c in spec.acceptance_criteria)
+    test_edit_count = int(state.get("test_edit_count", 0))
+    test_edit_note = (
+        "TEST EDIT LIMIT REACHED (1/1): Edit production code only."
+        if test_edit_count >= 1
+        else f"Test files available if test contradicts ACCEPTANCE CRITERIA: {', '.join(test_paths)}"
+    )
 
     error_cluster_text = (
         f"CATEGORY: {test_res.get('category', 'test_failure')}\n"
@@ -557,18 +718,24 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         sys_prompt = FIXER_ESCALATE_SYSTEM_PROMPT
         history_text = "\n".join(f"- {h}" for h in state.get("fix_history", [])) or "- (none)"
         body_prompt = (
-            f"TARGET FILE TO REGENERATE: {target_rel}\n"
+            f"DEFAULT TARGET FILE TO REGENERATE: {target_rel}\n"
+            f"{test_edit_note}\n"
             f"MODULE GOAL: {spec.goal}\n"
+            f"ACCEPTANCE CRITERIA:\n{acceptance_text}\n\n"
             f"FAILED APPROACHES:\n{history_text}\n\n"
             f"REPEATED ERROR:\n{error_cluster_text}\n\n"
-            f"CURRENT FILE CONTENT:\n{full_file}"
+            + (f"FAILING TEST FUNCTION:\n{failing_test_body}\n\n" if failing_test_body else "")
+            + f"CURRENT FILE CONTENT ({target_rel}):\n{full_file}"
         )
     else:
         sys_prompt = FIXER_SYSTEM_PROMPT
         body_prompt = (
-            f"TARGET FILE TO PATCH: {target_rel}\n"
+            f"DEFAULT TARGET FILE TO PATCH: {target_rel}\n"
+            f"{test_edit_note}\n"
+            f"ACCEPTANCE CRITERIA:\n{acceptance_text}\n\n"
             f"FIRST ERROR CLUSTER:\n{error_cluster_text}\n\n"
-            f"CODE AROUND ERROR:\n{snippet}"
+            + (f"FAILING TEST FUNCTION:\n{failing_test_body}\n\n" if failing_test_body else "")
+            + f"CODE AROUND ERROR ({target_rel}):\n{snippet}"
         )
 
     sections = [
@@ -577,7 +744,7 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         ContextSection(
             priority=PRIORITY_IMPORTS_AND_DEPS,
             name="allowed",
-            content=_format_deps_and_allowed(spec, root) + ("\n- pytest" if target_rel in {tf.path for tf in spec.test_files} else ""),
+            content=_format_deps_and_allowed(spec, root) + "\n- pytest (for test files only)",
         ),
         ContextSection(priority=PRIORITY_SIGNATURES, name="signatures", content=f"SIGNATURES:\n{sigs_text}" if sigs_text else ""),
     ]
@@ -589,7 +756,11 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     ]
 
     applied = False
-    last_patch_err = ""
+    chosen_rel = target_rel
+    last_patch_exc: Exception | None = None
+    orig_text = ""
+    new_text = ""
+
     for fmt_attempt in range(_MAX_FORMAT_RETRIES + 1):
         step += 1
         tag = "fixer_escalate" if escalate else "fixer"
@@ -609,31 +780,29 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
                 "escalated": state["escalated"] or escalate,
                 "step_counter": step,
                 "status": "needs_user",
+                "last_failure_reason": "bad_code",
                 "report": f"Ollama error in Fixer attempt {retry_num}: {exc}",
             }
 
+        override_rel, patch_body = parse_file_header(raw, allowed_targets)
+        chosen_rel = override_rel or target_rel
+        is_test_target = chosen_rel in test_paths
+
         try:
-            if escalate:
-                write_whole_file(
-                    workspace,
-                    target_rel,
-                    raw,
-                    from_fenced_response=True,
-                    snapshot_tag=f"fix{retry_num}",
-                    confirm_callback=confirm_cb,
-                )
-            else:
-                apply_search_replace(
-                    workspace,
-                    target_rel,
-                    raw,
-                    snapshot_tag=f"fix{retry_num}",
-                    confirm_callback=confirm_cb,
-                )
+            orig_text, new_text = _apply_fixer_patch(
+                workspace,
+                chosen_rel,
+                patch_body,
+                is_escalate=escalate,
+                is_test_target=is_test_target,
+                test_edit_count=test_edit_count,
+                snapshot_tag=f"fix{retry_num}",
+                confirm_cb=confirm_cb,
+            )
             applied = True
             break
         except PatchError as exc:
-            last_patch_err = str(exc)
+            last_patch_exc = exc
             if fmt_attempt >= _MAX_FORMAT_RETRIES:
                 break
             messages.append({"role": "assistant", "content": raw})
@@ -643,18 +812,23 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
             messages.append(
                 {
                     "role": "user",
-                    "content": f"Patch failed: {last_patch_err}\nRetry with {expected_fmt}.",
+                    "content": f"Patch rejected: {exc}\nRetry with {expected_fmt} making a real, valid change.",
                 }
             )
 
     if not applied:
         # Whole-file fallback for small files (<~80 lines) if SEARCH/REPLACE failed
-        if not escalate and len(full_file.splitlines()) <= 80:
+        fallback_resolved = workspace.resolve(chosen_rel)
+        fallback_content = fallback_resolved.read_text(encoding="utf-8") if fallback_resolved.is_file() else ""
+        if not escalate and len(fallback_content.splitlines()) <= 80:
             step += 1
             messages.append(
                 {
                     "role": "user",
-                    "content": "SEARCH/REPLACE failed. Output the complete corrected file in ONE fenced ```python block.",
+                    "content": (
+                        f"SEARCH/REPLACE failed. Output optional `FILE: {chosen_rel}` and the complete "
+                        "corrected file in ONE fenced ```python block."
+                    ),
                 }
             )
             try:
@@ -666,56 +840,87 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
                     num_predict=app_config.num_predict_fixer,
                     log_path=log_dir / f"{step:02d}_fixer_fallback{retry_num}.txt",
                 )
-                write_whole_file(
+                override_fb, body_fb = parse_file_header(raw_fallback, allowed_targets)
+                chosen_rel = override_fb or chosen_rel
+                orig_text, new_text = _apply_fixer_patch(
                     workspace,
-                    target_rel,
-                    raw_fallback,
-                    from_fenced_response=True,
+                    chosen_rel,
+                    body_fb,
+                    is_escalate=True,
+                    is_test_target=(chosen_rel in test_paths),
+                    test_edit_count=test_edit_count,
                     snapshot_tag=f"fix{retry_num}_fb",
-                    confirm_callback=confirm_cb,
+                    confirm_cb=confirm_cb,
                 )
                 applied = True
             except (OllamaError, PatchError) as exc:
-                last_patch_err = str(exc)
+                last_patch_exc = exc
 
     if not applied:
+        fail_reason = "fixer_no_change" if isinstance(last_patch_exc, PatchNoOpError) else "patch_failed"
         return {
             "retry_count": retry_num,
             "escalated": state["escalated"] or escalate,
             "step_counter": step,
             "status": "failed",
-            "report": f"Fixer failed to apply patch to {target_rel}: {last_patch_err}",
+            "last_failure_reason": fail_reason,
+            "report": f"Fixer failed to apply patch to {chosen_rel}: {last_patch_exc}",
         }
 
-    # Re-index if production file and validate imports
-    written_sigs = dict(state.get("written_signatures", {}))
-    is_prod = target_rel in {pf.path for pf in spec.production_files}
-    if is_prod:
-        written_sigs[target_rel] = index_python_file(
-            workspace.resolve(target_rel), root, source_dirs=app_config.source_dirs
+    is_test_target = chosen_rel in test_paths
+    test_edited = bool(state.get("test_edited", False))
+    if is_test_target:
+        test_edit_count += 1
+        test_edited = True
+        diff_lines = list(
+            difflib.unified_diff(
+                orig_text.splitlines(),
+                new_text.splitlines(),
+                fromfile=f"a/{chosen_rel}",
+                tofile=f"b/{chosen_rel}",
+                lineterm="",
+            )
+        )
+        step += 1
+        _write_log(
+            log_dir,
+            step,
+            "test_edit",
+            f"target: {chosen_rel}\nattempt: {retry_num}\n\n" + "\n".join(diff_lines) + "\n",
         )
 
-    patched_code = workspace.read_text(target_rel)
+    # Re-index if production file and validate imports/names
+    written_sigs = dict(state.get("written_signatures", {}))
+    is_prod = chosen_rel in prod_paths
+    if is_prod:
+        written_sigs[chosen_rel] = index_python_file(
+            workspace.resolve(chosen_rel), root, source_dirs=app_config.source_dirs
+        )
+
+    patched_code = workspace.read_text(chosen_rel)
     val = validate_python_imports(
         patched_code,
         root,
         allowed_imports=[*spec.allowed_imports, *(["pytest"] if not is_prod else [])],
         config=app_config,
         context_map={**load_context_map(root), **written_sigs},
-        file_path=target_rel,
+        file_path=chosen_rel,
     )
     if val.missing_dependencies:
         return {
             "retry_count": retry_num,
             "escalated": state["escalated"] or escalate,
             "written_signatures": written_sigs,
+            "test_edit_count": test_edit_count,
+            "test_edited": test_edited,
             "step_counter": step,
             "status": "needs_user",
-            "report": f"Undeclared dependencies after fix in {target_rel}: {', '.join(val.missing_dependencies)}",
+            "last_failure_reason": "import_error",
+            "report": f"Undeclared dependencies after fix in {chosen_rel}: {', '.join(val.missing_dependencies)}",
         }
 
     attempt_note = (
-        f"Attempt {retry_num} ({'escalated' if escalate else 'patch'} on {target_rel}, "
+        f"Attempt {retry_num} ({'escalated' if escalate else 'patch'} on {chosen_rel}, "
         f"hash={error_history[-1] if error_history else ''}): {first_err.get('message', '')[:120]}"
     )
     fix_history = [*state.get("fix_history", []), attempt_note]
@@ -725,8 +930,10 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         "escalated": state["escalated"] or escalate,
         "written_signatures": written_sigs,
         "fix_history": fix_history,
+        "test_edit_count": test_edit_count,
+        "test_edited": test_edited,
         "step_counter": step,
-        "current_file": target_rel,
+        "current_file": chosen_rel,
     }
 
 

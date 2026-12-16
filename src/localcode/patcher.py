@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import re
 import textwrap
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -28,6 +29,16 @@ class PatchFormatError(PatchError):
 
 class PatchApplyError(PatchError):
     """Raised when one or more SEARCH/REPLACE blocks fail to match atomically."""
+
+
+class PatchNoOpError(PatchApplyError):
+    """Raised when a patch or regeneration makes no effective change."""
+
+
+class TestEditRejectedError(PatchError):
+    """Raised when a test-file edit weakens tests, adds skip/xfail, or becomes trivial."""
+
+    __test__ = False
 
 
 class SearchReplaceBlock(BaseModel):
@@ -256,6 +267,7 @@ def apply_search_replace(
     *,
     snapshot_tag: str | None = None,
     confirm_callback: Callable[[str], bool] | None = None,
+    reject_noop: bool = True,
 ) -> PatchResult:
     """Parse and atomically apply SEARCH/REPLACE blocks to an existing jailed file."""
     resolved = workspace.resolve(target)
@@ -265,6 +277,10 @@ def apply_search_replace(
     blocks = parse_search_replace_blocks(patch_text)
     original_text = _read_exact_text(resolved)
     updated_text, line_ending = apply_blocks_to_text(original_text, blocks)
+    if reject_noop and updated_text == original_text:
+        raise PatchNoOpError(
+            "No-op patch: replacement produced code identical to the existing file."
+        )
 
     # Check write permission before creating snapshot or modifying file
     reason = workspace.requires_write_confirmation(resolved)
@@ -292,6 +308,7 @@ def write_whole_file(
     from_fenced_response: bool = False,
     snapshot_tag: str | None = None,
     confirm_callback: Callable[[str], bool] | None = None,
+    reject_noop: bool = False,
 ) -> PatchResult:
     """Write a whole file via workspace jail, snapshotting and preserving existing line endings."""
     resolved = workspace.resolve(target)
@@ -306,6 +323,10 @@ def write_whole_file(
 
     if resolved.is_file():
         existing = _read_exact_text(resolved)
+        if reject_noop and code.replace("\r\n", "\n").strip() == existing.replace("\r\n", "\n").strip():
+            raise PatchNoOpError(
+                "No-op regeneration: output code is identical to the existing file."
+            )
         line_ending = detect_line_ending(existing)
         snapshot_path = create_snapshot(workspace.project_root, resolved, tag=snapshot_tag)
     else:
@@ -322,3 +343,115 @@ def write_whole_file(
         blocks_applied=1,
         line_ending=line_ending,
     )
+
+
+def _count_skip_xfail(tree: ast.AST) -> int:
+    count = 0
+    skip_names = {"skip", "skipif", "xfail"}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for dec in node.decorator_list:
+                target = dec.func if isinstance(dec, ast.Call) else dec
+                if isinstance(target, ast.Attribute) and target.attr in skip_names:
+                    count += 1
+                elif isinstance(target, ast.Name) and target.id in skip_names:
+                    count += 1
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr in skip_names:
+                count += 1
+            elif isinstance(node.func, ast.Name) and node.func.id in skip_names:
+                count += 1
+    return count
+
+
+def _is_assertion_node(node: ast.AST) -> bool:
+    if isinstance(node, ast.Assert):
+        return True
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Attribute):
+            if node.func.attr in {"raises", "warns"} or node.func.attr.startswith("assert"):
+                return True
+        elif isinstance(node.func, ast.Name) and node.func.id.startswith("assert"):
+            return True
+    return False
+
+
+def _is_trivial_assert(stmt: ast.Assert) -> bool:
+    test = stmt.test
+    if isinstance(test, ast.Constant) and bool(test.value):
+        return True
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1:
+        if isinstance(test.ops[0], (ast.Eq, ast.Is)):
+            if ast.dump(test.left) == ast.dump(test.comparators[0]):
+                return True
+    return False
+
+
+def _collect_test_functions(tree: ast.Module) -> dict[str, tuple[int, list[ast.Assert]]]:
+    funcs: dict[str, tuple[int, list[ast.Assert]]] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            assert_nodes = [n for n in ast.walk(node) if isinstance(n, ast.Assert)]
+            assertion_count = sum(1 for n in ast.walk(node) if _is_assertion_node(n))
+            funcs[node.name] = (assertion_count, assert_nodes)
+    return funcs
+
+
+def validate_test_edit(original_code: str, updated_code: str) -> None:
+    """Reject test edits that add skip/xfail, delete assertions, or trivialize tests."""
+    try:
+        orig_tree = ast.parse(original_code)
+    except SyntaxError:
+        orig_tree = ast.Module(body=[], type_ignores=[])
+
+    try:
+        new_tree = ast.parse(updated_code)
+    except SyntaxError as exc:
+        raise TestEditRejectedError(f"Edited test file has syntax error at line {exc.lineno}: {exc.msg}") from exc
+
+    if _count_skip_xfail(new_tree) > _count_skip_xfail(orig_tree):
+        raise TestEditRejectedError("Rejected test edit: cannot add skip, skipif, or xfail.")
+
+    orig_funcs = _collect_test_functions(orig_tree)
+    new_funcs = _collect_test_functions(new_tree)
+    if not new_funcs:
+        raise TestEditRejectedError("Rejected test edit: test file must contain at least one test_ function.")
+
+    if len(new_funcs) < len(orig_funcs):
+        raise TestEditRejectedError(
+            "Rejected test edit: cannot delete existing test functions without replacement."
+        )
+
+    orig_total = sum(cnt for cnt, _ in orig_funcs.values())
+    new_total = sum(cnt for cnt, _ in new_funcs.values())
+    if new_total < orig_total:
+        raise TestEditRejectedError(
+            f"Rejected test edit: assertions decreased from {orig_total} to {new_total}."
+        )
+
+    orig_trivial_count = sum(
+        1 for _, asserts in orig_funcs.values() for a in asserts if _is_trivial_assert(a)
+    )
+    new_trivial_count = 0
+    for name, (cnt, asserts) in new_funcs.items():
+        if cnt == 0:
+            raise TestEditRejectedError(
+                f"Rejected test edit: test function '{name}' has no assertions."
+            )
+        new_trivial_count += sum(1 for a in asserts if _is_trivial_assert(a))
+
+    if new_trivial_count > orig_trivial_count:
+        raise TestEditRejectedError(
+            "Rejected test edit: cannot replace assertions with trivial checks like 'assert True' or 'x == x'."
+        )
+
+
+def parse_file_header(raw_response: str, allowed_paths: Sequence[str]) -> tuple[str | None, str]:
+    """Extract optional 'FILE: <rel_path>' header line if it names an allowed file."""
+    lines = raw_response.lstrip().splitlines()
+    if lines and lines[0].strip().upper().startswith("FILE:"):
+        candidate = lines[0].split(":", maxsplit=1)[1].strip().strip("`'\"").replace("\\", "/")
+        if candidate in allowed_paths:
+            remainder = "\n".join(lines[1:])
+            return candidate, remainder
+    return None, raw_response

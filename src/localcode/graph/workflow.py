@@ -154,6 +154,9 @@ def run_module(
         "written_signatures": {},
         "fix_history": [],
         "escalated": False,
+        "test_edit_count": 0,
+        "test_edited": False,
+        "last_failure_reason": "",
         "branch_name": branch_name,
         "commit_sha": "",
     }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -362,3 +363,311 @@ def validate_planned_imports(
         context_map=context_map,
         declared_deps=declared_deps,
     )
+
+
+class UndefinedNameInfo(BaseModel):
+    """Undefined name detected by deterministic AST scope analysis."""
+
+    name: str
+    line: int
+    message: str
+
+
+_BUILTIN_NAMES: frozenset[str] = frozenset(dir(builtins)) | {
+    "__name__",
+    "__file__",
+    "__doc__",
+    "__package__",
+    "__spec__",
+    "__annotations__",
+    "__builtins__",
+}
+
+
+def _collect_target_names(target: ast.AST) -> set[str]:
+    names: set[str] = set()
+    if isinstance(target, ast.Name):
+        names.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List, ast.Starred)):
+        elts = [target.value] if isinstance(target, ast.Starred) else target.elts
+        for elt in elts:
+            names.update(_collect_target_names(elt))
+    return names
+
+
+def _collect_pattern_names(pattern: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(pattern):
+        if isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            names.add(node.rest)
+    return names
+
+
+def _collect_scope_bindings(stmts: Sequence[ast.stmt]) -> tuple[set[str], bool]:
+    """Collect names bound directly in a statement list (without descending into defs/classes)."""
+    bound: set[str] = set()
+    has_star = False
+
+    def _walk_stmt(node: ast.AST) -> None:
+        nonlocal has_star
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+            return
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound.add(alias.asname or alias.name.split(".")[0])
+            return
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "*":
+                    has_star = True
+                else:
+                    bound.add(alias.asname or alias.name)
+            return
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                bound.update(_collect_target_names(tgt))
+        elif isinstance(node, ast.AugAssign):
+            bound.update(_collect_target_names(node.target))
+        elif isinstance(node, ast.AnnAssign):
+            bound.update(_collect_target_names(node.target))
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            bound.update(_collect_target_names(node.target))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    bound.update(_collect_target_names(item.optional_vars))
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, ast.NamedExpr):
+            bound.add(node.target.id)
+        elif isinstance(node, ast.Global):
+            bound.update(node.names)
+        elif isinstance(node, ast.Nonlocal):
+            bound.update(node.names)
+        elif isinstance(node, ast.TypeAlias):
+            bound.add(node.name.id)
+        elif isinstance(node, ast.match_case):
+            bound.update(_collect_pattern_names(node.pattern))
+
+        for child in ast.iter_child_nodes(node):
+            if not isinstance(child, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                _walk_stmt(child)
+
+    for stmt in stmts:
+        _walk_stmt(stmt)
+    return bound, has_star
+
+
+def _arg_names(args: ast.arguments) -> set[str]:
+    names: set[str] = set()
+    for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+        names.add(arg.arg)
+    if args.vararg:
+        names.add(args.vararg.arg)
+    if args.kwarg:
+        names.add(args.kwarg.arg)
+    return names
+
+
+def _type_param_names(node: ast.AST) -> set[str]:
+    params = getattr(node, "type_params", ())
+    return {p.name for p in params if hasattr(p, "name")}
+
+
+def find_undefined_names(code: str) -> list[UndefinedNameInfo]:
+    """Deterministically detect undefined names using AST scope analysis."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return []
+
+    future_annotations = any(
+        isinstance(stmt, ast.ImportFrom)
+        and stmt.module == "__future__"
+        and any(a.name == "annotations" for a in stmt.names)
+        for stmt in tree.body
+    )
+    module_all_bound, has_star = _collect_scope_bindings(tree.body)
+    if has_star:
+        return []
+
+    findings: list[UndefinedNameInfo] = []
+    seen: set[tuple[str, int]] = set()
+
+    def _record(name: str, line: int) -> None:
+        key = (name, line)
+        if key not in seen:
+            seen.add(key)
+            findings.append(
+                UndefinedNameInfo(
+                    name=name,
+                    line=line,
+                    message=f"NameError: name '{name}' is not defined (line {line})",
+                )
+            )
+
+    def _visit_expr(
+        node: ast.AST,
+        local_defined: set[str],
+        enclosing_funcs: set[str],
+        *,
+        in_annotation: bool = False,
+    ) -> None:
+        if in_annotation and future_annotations:
+            return
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load):
+                visible = _BUILTIN_NAMES | local_defined | enclosing_funcs
+                if node.id not in visible:
+                    _record(node.id, node.lineno)
+            elif isinstance(node.ctx, ast.Store):
+                local_defined.add(node.id)
+            return
+        if isinstance(node, ast.NamedExpr):
+            _visit_expr(node.value, local_defined, enclosing_funcs)
+            local_defined.add(node.target.id)
+            return
+        if isinstance(node, ast.Lambda):
+            # Defaults are evaluated in the outer scope
+            for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
+                _visit_expr(default, local_defined, enclosing_funcs)
+            fn_scope = _arg_names(node.args)
+            _visit_expr(node.body, fn_scope, enclosing_funcs | local_defined)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # First generator iter is evaluated in the outer scope
+            comp_locals: set[str] = set()
+            comp_enclosing = enclosing_funcs | local_defined
+            for idx, gen in enumerate(node.generators):
+                if idx == 0:
+                    _visit_expr(gen.iter, local_defined, enclosing_funcs)
+                else:
+                    _visit_expr(gen.iter, comp_locals, comp_enclosing)
+                comp_locals.update(_collect_target_names(gen.target))
+                for if_expr in gen.ifs:
+                    _visit_expr(if_expr, comp_locals, comp_enclosing)
+            if isinstance(node, ast.DictComp):
+                _visit_expr(node.key, comp_locals, comp_enclosing)
+                _visit_expr(node.value, comp_locals, comp_enclosing)
+            else:
+                _visit_expr(node.elt, comp_locals, comp_enclosing)
+            return
+        for child in ast.iter_child_nodes(node):
+            _visit_expr(child, local_defined, enclosing_funcs, in_annotation=in_annotation)
+
+    def _visit_stmts(
+        stmts: Sequence[ast.stmt],
+        local_defined: set[str],
+        enclosing_funcs: set[str],
+        *,
+        is_class_body: bool = False,
+    ) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    local_defined.add(alias.asname or alias.name.split(".")[0])
+                continue
+            if isinstance(stmt, ast.ImportFrom):
+                for alias in stmt.names:
+                    if alias.name != "*":
+                        local_defined.add(alias.asname or alias.name)
+                continue
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in stmt.decorator_list:
+                    _visit_expr(dec, local_defined, enclosing_funcs)
+                tparams = _type_param_names(stmt)
+                for default in (*stmt.args.defaults, *(d for d in stmt.args.kw_defaults if d is not None)):
+                    _visit_expr(default, local_defined | tparams, enclosing_funcs)
+                for arg in (*stmt.args.posonlyargs, *stmt.args.args, *stmt.args.kwonlyargs, stmt.args.vararg, stmt.args.kwarg):
+                    if arg is not None and arg.annotation is not None:
+                        _visit_expr(arg.annotation, local_defined | tparams, enclosing_funcs | module_all_bound, in_annotation=True)
+                if stmt.returns is not None:
+                    _visit_expr(stmt.returns, local_defined | tparams, enclosing_funcs | module_all_bound, in_annotation=True)
+
+                local_defined.add(stmt.name)
+                # Inside a function, class-body names are NOT in scope (Python LEGB rule)
+                fn_enclosing = enclosing_funcs if is_class_body else (enclosing_funcs | local_defined)
+                fn_enclosing = fn_enclosing | module_all_bound
+                fn_bound, fn_star = _collect_scope_bindings(stmt.body)
+                if not fn_star:
+                    fn_locals = _arg_names(stmt.args) | fn_bound | tparams
+                    _visit_stmts(stmt.body, fn_locals, fn_enclosing | fn_locals)
+                continue
+            if isinstance(stmt, ast.ClassDef):
+                for dec in stmt.decorator_list:
+                    _visit_expr(dec, local_defined, enclosing_funcs)
+                tparams = _type_param_names(stmt)
+                for base in stmt.bases:
+                    _visit_expr(base, local_defined | tparams, enclosing_funcs)
+                for kw in stmt.keywords:
+                    _visit_expr(kw.value, local_defined | tparams, enclosing_funcs)
+                local_defined.add(stmt.name)
+                cls_locals: set[str] = set(tparams)
+                cls_enclosing = (enclosing_funcs if is_class_body else (enclosing_funcs | local_defined)) | module_all_bound
+                _visit_stmts(stmt.body, cls_locals, cls_enclosing, is_class_body=True)
+                continue
+            if isinstance(stmt, ast.Assign):
+                _visit_expr(stmt.value, local_defined, enclosing_funcs)
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        local_defined.add(tgt.id)
+                    else:
+                        _visit_expr(tgt, local_defined, enclosing_funcs)
+                        local_defined.update(_collect_target_names(tgt))
+                continue
+            if isinstance(stmt, ast.AnnAssign):
+                if stmt.value is not None:
+                    _visit_expr(stmt.value, local_defined, enclosing_funcs)
+                _visit_expr(stmt.annotation, local_defined, enclosing_funcs | module_all_bound, in_annotation=True)
+                local_defined.update(_collect_target_names(stmt.target))
+                continue
+            if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                _visit_expr(stmt.iter, local_defined, enclosing_funcs)
+                local_defined.update(_collect_target_names(stmt.target))
+                _visit_stmts(stmt.body, local_defined, enclosing_funcs, is_class_body=is_class_body)
+                _visit_stmts(stmt.orelse, local_defined, enclosing_funcs, is_class_body=is_class_body)
+                continue
+            if isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    _visit_expr(item.context_expr, local_defined, enclosing_funcs)
+                    if item.optional_vars is not None:
+                        local_defined.update(_collect_target_names(item.optional_vars))
+                _visit_stmts(stmt.body, local_defined, enclosing_funcs, is_class_body=is_class_body)
+                continue
+            if isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
+                _visit_stmts(stmt.body, local_defined, enclosing_funcs, is_class_body=is_class_body)
+                for handler in stmt.handlers:
+                    if handler.type is not None:
+                        _visit_expr(handler.type, local_defined, enclosing_funcs)
+                    if handler.name:
+                        local_defined.add(handler.name)
+                    _visit_stmts(handler.body, local_defined, enclosing_funcs, is_class_body=is_class_body)
+                _visit_stmts(stmt.orelse, local_defined, enclosing_funcs, is_class_body=is_class_body)
+                _visit_stmts(stmt.finalbody, local_defined, enclosing_funcs, is_class_body=is_class_body)
+                continue
+            if isinstance(stmt, ast.If):
+                _visit_expr(stmt.test, local_defined, enclosing_funcs)
+                _visit_stmts(stmt.body, local_defined, enclosing_funcs, is_class_body=is_class_body)
+                _visit_stmts(stmt.orelse, local_defined, enclosing_funcs, is_class_body=is_class_body)
+                continue
+            if isinstance(stmt, ast.While):
+                _visit_expr(stmt.test, local_defined, enclosing_funcs)
+                _visit_stmts(stmt.body, local_defined, enclosing_funcs, is_class_body=is_class_body)
+                _visit_stmts(stmt.orelse, local_defined, enclosing_funcs, is_class_body=is_class_body)
+                continue
+            if isinstance(stmt, ast.Match):
+                _visit_expr(stmt.subject, local_defined, enclosing_funcs)
+                for case in stmt.cases:
+                    local_defined.update(_collect_pattern_names(case.pattern))
+                    if case.guard is not None:
+                        _visit_expr(case.guard, local_defined, enclosing_funcs)
+                    _visit_stmts(case.body, local_defined, enclosing_funcs, is_class_body=is_class_body)
+                continue
+            for child in ast.iter_child_nodes(stmt):
+                _visit_expr(child, local_defined, enclosing_funcs)
+
+    _visit_stmts(tree.body, set(), set())
+    return findings
