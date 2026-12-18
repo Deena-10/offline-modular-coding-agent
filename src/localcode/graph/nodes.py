@@ -46,7 +46,9 @@ from localcode.patcher import (
     TestEditRejectedError,
     apply_blocks_to_text,
     apply_search_replace,
+    ensure_future_imports_first,
     extract_code_block,
+    merge_test_functions,
     parse_file_header,
     parse_search_replace_blocks,
     validate_test_edit,
@@ -295,7 +297,8 @@ def coder_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
                 f"TARGET FILE TO WRITE: {rel_path}\n"
                 f"MODULE GOAL: {spec.goal}\n"
                 "INTERFACES:\n" + "\n".join(f"- {i}" for i in spec.interfaces) + "\n"
-                "ACCEPTANCE CRITERIA:\n" + "\n".join(f"- {c}" for c in spec.acceptance_criteria)
+                "ACCEPTANCE CRITERIA:\n" + "\n".join(f"- {c}" for c in spec.acceptance_criteria) + "\n"
+                "EXAMPLES:\n" + "\n".join(f"- {ex}" for ex in spec.examples)
             ),
         ),
         ContextSection(
@@ -436,7 +439,9 @@ def tester_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
             content=(
                 f"TARGET TEST FILE: {test_file}\n"
                 f"MODULE GOAL: {spec.goal}\n"
-                "ACCEPTANCE CRITERIA:\n" + "\n".join(f"- {c}" for c in spec.acceptance_criteria)
+                "ACCEPTANCE CRITERIA:\n" + "\n".join(f"- {c}" for c in spec.acceptance_criteria) + "\n"
+                "EXAMPLES (write concrete assertions for every example):\n"
+                + "\n".join(f"- {ex}" for ex in spec.examples)
             ),
         ),
         ContextSection(
@@ -616,12 +621,23 @@ def test_runner_node(state: AgentState, config: RunnableConfig) -> dict[str, Any
     }
 
 
+def _is_small_patch_error(test_res: dict[str, Any], same_error_twice: bool) -> bool:
+    """Use SEARCH/REPLACE only for small import/undefined-name/syntax errors."""
+    if same_error_twice:
+        return False
+    if str(test_res.get("category", "")) == "syntax":
+        return True
+    errors = test_res.get("errors") or []
+    msg = str(errors[0].get("message", "")) if errors else ""
+    return any(tok in msg for tok in ("NameError:", "ImportError:", "ModuleNotFoundError:", "SyntaxError:"))
+
+
 def _apply_fixer_patch(
     workspace: Workspace,
     chosen_rel: str,
     patch_body: str,
     *,
-    is_escalate: bool,
+    is_regenerate: bool,
     is_test_target: bool,
     test_edit_count: int,
     snapshot_tag: str,
@@ -636,8 +652,12 @@ def _apply_fixer_patch(
     resolved = workspace.resolve(chosen_rel)
     existing = resolved.read_text(encoding="utf-8") if resolved.is_file() else ""
 
-    if is_escalate:
+    if is_regenerate:
         candidate = extract_code_block(patch_body)
+        if is_test_target and existing:
+            candidate = merge_test_functions(existing, candidate)
+        if resolved.suffix == ".py":
+            candidate = ensure_future_imports_first(candidate)
         if existing and candidate.replace("\r\n", "\n").strip() == existing.replace("\r\n", "\n").strip():
             raise PatchNoOpError("No-op regeneration: output code is identical to the existing file.")
         if is_test_target:
@@ -655,6 +675,8 @@ def _apply_fixer_patch(
 
     blocks = parse_search_replace_blocks(patch_body)
     candidate, _ = apply_blocks_to_text(existing, blocks)
+    if resolved.suffix == ".py":
+        candidate = ensure_future_imports_first(candidate)
     if candidate == existing:
         raise PatchNoOpError("No-op patch: replacement produced code identical to the existing file.")
     if is_test_target:
@@ -671,7 +693,7 @@ def _apply_fixer_patch(
 
 
 def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
-    """Fix first error cluster with SEARCH/REPLACE, escalating on repeated error hash."""
+    """Patch small import/name errors, or regenerate failing file from scratch at temp 0.3."""
     client, app_config, workspace, confirm_cb = _get_runtime(config)
     root = workspace.project_root
     spec = ModuleSpec.model_validate(state["module_spec"])
@@ -681,13 +703,17 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
 
     error_history = state["error_history"]
     same_error_twice = len(error_history) >= 2 and error_history[-1] == error_history[-2]
-    escalate = same_error_twice
 
     prod_paths = [pf.path for pf in spec.production_files]
     test_paths = [tf.path for tf in spec.test_files]
     allowed_targets = [*prod_paths, *test_paths]
 
     test_res = state.get("test_result") or {}
+    use_patch = _is_small_patch_error(test_res, same_error_twice)
+    regenerate = not use_patch
+    escalate = same_error_twice
+    call_temp = app_config.temperature_code if use_patch else app_config.temperature_retry
+
     errors = test_res.get("errors") or []
     first_err = errors[0] if errors else {"file": "", "line": None, "message": test_res.get("raw_tail", "Unknown error")}
     target_rel = _choose_target_file(state, spec)
@@ -695,15 +721,17 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
 
     err_line = first_err.get("line") if str(first_err.get("file", "")).replace("\\", "/") == target_rel else None
     snippet = _extract_code_snippet(target_resolved, err_line)
-    full_file = target_resolved.read_text(encoding="utf-8") if target_resolved.is_file() else ""
     failing_test_body = _extract_failing_test_function(root, test_paths, first_err)
-    sigs_text = format_signatures_for_prompt(state.get("written_signatures", {}))
+    other_sigs = {k: v for k, v in state.get("written_signatures", {}).items() if k != target_rel}
+    sigs_text = format_signatures_for_prompt(other_sigs)
+    interfaces_text = "\n".join(f"- {i}" for i in spec.interfaces)
     acceptance_text = "\n".join(f"- {c}" for c in spec.acceptance_criteria)
+    examples_text = "\n".join(f"- {ex}" for ex in spec.examples)
     test_edit_count = int(state.get("test_edit_count", 0))
     test_edit_note = (
         "TEST EDIT LIMIT REACHED (1/1): Edit production code only."
         if test_edit_count >= 1
-        else f"Test files available if test contradicts ACCEPTANCE CRITERIA: {', '.join(test_paths)}"
+        else f"Test files available ONLY if test contradicts ACCEPTANCE CRITERIA or EXAMPLES: {', '.join(test_paths)}"
     )
 
     error_cluster_text = (
@@ -714,25 +742,27 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         f"TRACEBACK TAIL:\n{str(test_res.get('raw_tail', ''))[-1200:]}"
     )
 
-    if escalate:
+    if regenerate:
         sys_prompt = FIXER_ESCALATE_SYSTEM_PROMPT
         history_text = "\n".join(f"- {h}" for h in state.get("fix_history", [])) or "- (none)"
         body_prompt = (
-            f"DEFAULT TARGET FILE TO REGENERATE: {target_rel}\n"
+            f"TARGET FILE TO REGENERATE: {target_rel}\n"
             f"{test_edit_note}\n"
             f"MODULE GOAL: {spec.goal}\n"
-            f"ACCEPTANCE CRITERIA:\n{acceptance_text}\n\n"
+            f"INTERFACES:\n{interfaces_text}\n"
+            f"ACCEPTANCE CRITERIA:\n{acceptance_text}\n"
+            f"EXAMPLES:\n{examples_text}\n\n"
             f"FAILED APPROACHES:\n{history_text}\n\n"
-            f"REPEATED ERROR:\n{error_cluster_text}\n\n"
-            + (f"FAILING TEST FUNCTION:\n{failing_test_body}\n\n" if failing_test_body else "")
-            + f"CURRENT FILE CONTENT ({target_rel}):\n{full_file}"
+            f"ERROR:\n{error_cluster_text}\n\n"
+            + (f"FAILING TEST FUNCTION:\n{failing_test_body}" if failing_test_body else "")
         )
     else:
         sys_prompt = FIXER_SYSTEM_PROMPT
         body_prompt = (
             f"DEFAULT TARGET FILE TO PATCH: {target_rel}\n"
             f"{test_edit_note}\n"
-            f"ACCEPTANCE CRITERIA:\n{acceptance_text}\n\n"
+            f"ACCEPTANCE CRITERIA:\n{acceptance_text}\n"
+            f"EXAMPLES:\n{examples_text}\n\n"
             f"FIRST ERROR CLUSTER:\n{error_cluster_text}\n\n"
             + (f"FAILING TEST FUNCTION:\n{failing_test_body}\n\n" if failing_test_body else "")
             + f"CODE AROUND ERROR ({target_rel}):\n{snippet}"
@@ -763,13 +793,13 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
 
     for fmt_attempt in range(_MAX_FORMAT_RETRIES + 1):
         step += 1
-        tag = "fixer_escalate" if escalate else "fixer"
+        tag = "fixer_regen" if regenerate else "fixer_patch"
         log_path = log_dir / f"{step:02d}_{tag}_attempt{retry_num}.txt"
         try:
             raw = _call_llm_with_log(
                 client,
                 messages,
-                temperature=app_config.temperature_code,
+                temperature=call_temp,
                 num_ctx=app_config.num_ctx,
                 num_predict=app_config.num_predict_fixer,
                 log_path=log_path,
@@ -793,7 +823,7 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
                 workspace,
                 chosen_rel,
                 patch_body,
-                is_escalate=escalate,
+                is_regenerate=regenerate,
                 is_test_target=is_test_target,
                 test_edit_count=test_edit_count,
                 snapshot_tag=f"fix{retry_num}",
@@ -807,7 +837,7 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
                 break
             messages.append({"role": "assistant", "content": raw})
             expected_fmt = (
-                "one fenced ```python code block" if escalate else "valid SEARCH/REPLACE blocks matching exact lines"
+                "one fenced ```python code block" if regenerate else "valid SEARCH/REPLACE blocks matching exact lines"
             )
             messages.append(
                 {
@@ -820,7 +850,7 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         # Whole-file fallback for small files (<~80 lines) if SEARCH/REPLACE failed
         fallback_resolved = workspace.resolve(chosen_rel)
         fallback_content = fallback_resolved.read_text(encoding="utf-8") if fallback_resolved.is_file() else ""
-        if not escalate and len(fallback_content.splitlines()) <= 80:
+        if use_patch and len(fallback_content.splitlines()) <= 80:
             step += 1
             messages.append(
                 {
@@ -835,7 +865,7 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
                 raw_fallback = _call_llm_with_log(
                     client,
                     messages,
-                    temperature=app_config.temperature_code,
+                    temperature=app_config.temperature_retry,
                     num_ctx=app_config.num_ctx,
                     num_predict=app_config.num_predict_fixer,
                     log_path=log_dir / f"{step:02d}_fixer_fallback{retry_num}.txt",
@@ -846,7 +876,7 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
                     workspace,
                     chosen_rel,
                     body_fb,
-                    is_escalate=True,
+                    is_regenerate=True,
                     is_test_target=(chosen_rel in test_paths),
                     test_edit_count=test_edit_count,
                     snapshot_tag=f"fix{retry_num}_fb",
@@ -920,7 +950,7 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         }
 
     attempt_note = (
-        f"Attempt {retry_num} ({'escalated' if escalate else 'patch'} on {chosen_rel}, "
+        f"Attempt {retry_num} ({'regen' if regenerate else 'patch'} on {chosen_rel}, "
         f"hash={error_history[-1] if error_history else ''}): {first_err.get('message', '')[:120]}"
     )
     fix_history = [*state.get("fix_history", []), attempt_note]

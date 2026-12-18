@@ -64,6 +64,72 @@ def detect_line_ending(text: str) -> str:
     return "\n"
 
 
+_FUTURE_IMPORT_RE = re.compile(r"^from\s+__future__\s+import\s+.+$")
+
+
+def ensure_future_imports_first(code: str) -> str:
+    """Ensure top-level `from __future__ import ...` lines precede all other imports/code."""
+    if "__future__" not in code:
+        return code
+
+    line_ending = detect_line_ending(code)
+    lines = code.replace("\r\n", "\n").split("\n")
+
+    # Skip leading blanks, comments, and optional module docstring
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        if idx == 0 or all(not ln.strip() or ln.strip().startswith("#") for ln in lines[:idx]):
+            for quote in ('"""', "'''"):
+                if stripped.startswith(quote):
+                    rest = stripped[3:]
+                    if quote in rest:
+                        idx += 1
+                        break
+                    idx += 1
+                    while idx < len(lines) and quote not in lines[idx]:
+                        idx += 1
+                    if idx < len(lines):
+                        idx += 1
+                    break
+            else:
+                break
+            continue
+        break
+
+    insert_at = idx
+    future_indices: list[int] = [
+        i for i in range(insert_at, len(lines)) if _FUTURE_IMPORT_RE.match(lines[i])
+    ]
+    if not future_indices:
+        return code
+
+    # Check if any non-blank, non-comment, non-future line precedes a future import
+    needs_reorder = any(
+        lines[j].strip()
+        and not lines[j].strip().startswith("#")
+        and not _FUTURE_IMPORT_RE.match(lines[j])
+        for j in range(insert_at, max(future_indices))
+    )
+    if not needs_reorder:
+        return code
+
+    future_lines = [lines[i] for i in future_indices]
+    remaining = [ln for i, ln in enumerate(lines) if i not in set(future_indices)]
+    # Collapse duplicate blank lines where future import was removed
+    new_lines = remaining[:insert_at] + future_lines
+    tail = remaining[insert_at:]
+    if tail and tail[0].strip():
+        new_lines.append("")
+    new_lines.extend(tail)
+
+    result_lf = "\n".join(new_lines)
+    return result_lf.replace("\n", "\r\n") if line_ending == "\r\n" else result_lf
+
+
 def _read_exact_text(path: Path) -> str:
     with path.open("r", encoding="utf-8", newline="") as handle:
         return handle.read()
@@ -277,6 +343,8 @@ def apply_search_replace(
     blocks = parse_search_replace_blocks(patch_text)
     original_text = _read_exact_text(resolved)
     updated_text, line_ending = apply_blocks_to_text(original_text, blocks)
+    if resolved.suffix == ".py":
+        updated_text = ensure_future_imports_first(updated_text)
     if reject_noop and updated_text == original_text:
         raise PatchNoOpError(
             "No-op patch: replacement produced code identical to the existing file."
@@ -335,6 +403,8 @@ def write_whole_file(
 
     normalized_lf = code.replace("\r\n", "\n")
     final_text = normalized_lf.replace("\n", "\r\n") if line_ending == "\r\n" else normalized_lf
+    if resolved.suffix == ".py":
+        final_text = ensure_future_imports_first(final_text)
     _write_exact_text(resolved, final_text)
 
     return PatchResult(
@@ -444,6 +514,52 @@ def validate_test_edit(original_code: str, updated_code: str) -> None:
         raise TestEditRejectedError(
             "Rejected test edit: cannot replace assertions with trivial checks like 'assert True' or 'x == x'."
         )
+
+
+def merge_test_functions(original_code: str, candidate_code: str) -> str:
+    """If candidate_code is a partial test-function rewrite (no imports), merge by function name."""
+    try:
+        orig_tree = ast.parse(original_code)
+        cand_tree = ast.parse(candidate_code)
+    except SyntaxError:
+        return candidate_code
+
+    has_imports = any(isinstance(n, (ast.Import, ast.ImportFrom)) for n in cand_tree.body)
+    if has_imports:
+        return candidate_code
+
+    orig_nodes = {
+        n.name: n
+        for n in orig_tree.body
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test_")
+    }
+    cand_nodes = {
+        n.name: n
+        for n in cand_tree.body
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test_")
+    }
+    if not cand_nodes or not set(cand_nodes).issubset(orig_nodes):
+        return candidate_code
+
+    line_ending = detect_line_ending(original_code)
+    orig_lines = original_code.replace("\r\n", "\n").split("\n")
+    cand_lines = candidate_code.replace("\r\n", "\n").split("\n")
+
+    # Replace in reverse line order so earlier offsets stay valid
+    replacements = sorted(
+        ((orig_nodes[name], cand_nodes[name]) for name in cand_nodes),
+        key=lambda pair: pair[0].lineno,
+        reverse=True,
+    )
+    for orig_fn, cand_fn in replacements:
+        o_start = orig_fn.lineno - 1
+        o_end = orig_fn.end_lineno or orig_fn.lineno
+        c_start = cand_fn.lineno - 1
+        c_end = cand_fn.end_lineno or cand_fn.lineno
+        orig_lines[o_start:o_end] = cand_lines[c_start:c_end]
+
+    merged_lf = "\n".join(orig_lines)
+    return merged_lf.replace("\n", "\r\n") if line_ending == "\r\n" else merged_lf
 
 
 def parse_file_header(raw_response: str, allowed_paths: Sequence[str]) -> tuple[str | None, str]:

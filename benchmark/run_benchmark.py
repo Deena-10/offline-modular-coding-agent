@@ -24,12 +24,13 @@ ORIG_SPECS_DIR = BENCHMARK_DIR / "specs"
 NEW_SPECS_DIR = BENCHMARK_DIR / "specs_new"
 RESULTS_PATH = BENCHMARK_DIR / "results.md"
 
-PHASE5_BASELINE = {
-    "first_try_rate": "5/10 (50.0%)",
-    "after_fix_rate": "5/10 (50.0%)",
-    "avg_retries": "1.50",
-    "avg_time": "41.41s",
-}
+HISTORICAL_BASELINES = [
+    ("Phase 5 Baseline (Orig 10)", "5/10 (50.0%)", "5/10 (50.0%)", "1.50", "41.41s", "0", "`{'wrong_logic': 5}`"),
+    ("Phase 5c Run 1 (Orig 10)", "3/10 (30.0%)", "3/10 (30.0%)", "1.70", "68.41s", "1", "`{'bad_code': 4, 'fixer_no_change': 1, 'patch_failed': 2}`"),
+    ("Phase 5c Run 2 (Orig 10)", "5/10 (50.0%)", "5/10 (50.0%)", "1.20", "56.17s", "2", "`{'import_error': 2, 'fixer_no_change': 2, 'patch_failed': 1}`"),
+    ("Phase 5c Run 1 (New 5)", "3/5 (60.0%)", "3/5 (60.0%)", "1.00", "54.10s", "1", "`{'patch_failed': 1, 'bad_test': 1}`"),
+    ("Phase 5c Run 2 (New 5)", "4/5 (80.0%)", "4/5 (80.0%)", "0.60", "40.41s", "0", "`{'bad_test': 1}`"),
+]
 
 VALID_FAILURE_CATEGORIES = (
     "bad_test",
@@ -171,28 +172,57 @@ def main() -> None:
                 }
             )
 
+    # Aggregate averages and per-module pass counts across runs
+    n_runs = len(all_runs)
+    orig_agg = _summarize([r for run in all_runs for r in run["orig_rows"]])
+    new_agg = _summarize([r for run in all_runs for r in run["new_rows"]])
+    comb_agg = _summarize([r for run in all_runs for r in (*run["orig_rows"], *run["new_rows"])])
+
+    per_module_rows: dict[str, list[dict[str, Any]]] = {}
+    for run in all_runs:
+        for r in [*run["orig_rows"], *run["new_rows"]]:
+            per_module_rows.setdefault(r["module_id"], []).append(r)
+
     md_lines: list[str] = [
         "# Benchmark Results",
         "",
         f"- Date (UTC): {datetime.now(timezone.utc).isoformat()}",
-        f"- Model: `{config.model}` (`num_ctx={config.num_ctx}`, `max_fix_retries={config.max_fix_retries}`)",
+        f"- Model: `{config.model}` (`num_ctx={config.num_ctx}`, `max_fix_retries={config.max_fix_retries}`, `temperature_retry={config.temperature_retry}`)",
+        f"- Runs executed: **{n_runs}**",
         "",
-        "## Comparison vs Phase 5 Baseline (Original 10 Specs)",
+        "## Phase 5d Averages Across Runs vs Historical Baselines",
         "",
-        "| Run | First-try Pass Rate | Pass Rate After Fixes | Avg Fix Attempts | Avg Time/Module | Test Edits | Failure Categories |",
+        "| Run / Summary | First-try Pass Rate | Pass Rate After Fixes | Avg Fix Attempts | Avg Time/Module | Test Edits | Failure Categories |",
         "|---|---|---|---:|---:|---:|---|",
-        (
-            f"| Phase 5 Baseline | {PHASE5_BASELINE['first_try_rate']} | "
-            f"{PHASE5_BASELINE['after_fix_rate']} | {PHASE5_BASELINE['avg_retries']} | "
-            f"{PHASE5_BASELINE['avg_time']} | 0 | `{{'wrong_logic': 5}}` |"
-        ),
     ]
+    for label, ft, af, ar, at, te, fc in HISTORICAL_BASELINES:
+        md_lines.append(f"| {label} | {ft} | {af} | {ar} | {at} | {te} | {fc} |")
+
+    md_lines.append(
+        f"| **Phase 5d Avg ({n_runs} runs, Orig 10)** | "
+        f"**{orig_agg['first_try']}/{orig_agg['total']} ({orig_agg['first_try']*100/orig_agg['total']:.1f}%)** | "
+        f"**{orig_agg['passed']}/{orig_agg['total']} ({orig_agg['passed']*100/orig_agg['total']:.1f}%)** | "
+        f"{orig_agg['avg_retries']:.2f} | {orig_agg['avg_time']:.2f}s | {orig_agg['test_edits']} | `{orig_agg['categories']}` |"
+    )
+    if new_agg["total"]:
+        md_lines.append(
+            f"| **Phase 5d Avg ({n_runs} runs, New 5)** | "
+            f"**{new_agg['first_try']}/{new_agg['total']} ({new_agg['first_try']*100/new_agg['total']:.1f}%)** | "
+            f"**{new_agg['passed']}/{new_agg['total']} ({new_agg['passed']*100/new_agg['total']:.1f}%)** | "
+            f"{new_agg['avg_retries']:.2f} | {new_agg['avg_time']:.2f}s | {new_agg['test_edits']} | `{new_agg['categories']}` |"
+        )
+    md_lines.append(
+        f"| **Phase 5d Avg ({n_runs} runs, All 15)** | "
+        f"**{comb_agg['first_try']}/{comb_agg['total']} ({comb_agg['first_try']*100/comb_agg['total']:.1f}%)** | "
+        f"**{comb_agg['passed']}/{comb_agg['total']} ({comb_agg['passed']*100/comb_agg['total']:.1f}%)** | "
+        f"{comb_agg['avg_retries']:.2f} | {comb_agg['avg_time']:.2f}s | {comb_agg['test_edits']} | `{comb_agg['categories']}` |"
+    )
 
     for run in all_runs:
         os_sum = run["orig_summary"]
         ns_sum = run["new_summary"]
         md_lines.append(
-            f"| Phase 5c Run {run['run_idx']} (Orig 10) | "
+            f"| Phase 5d Run {run['run_idx']} (Orig 10) | "
             f"{os_sum['first_try']}/{os_sum['total']} ({os_sum['first_try']*100/os_sum['total']:.1f}%) | "
             f"{os_sum['passed']}/{os_sum['total']} ({os_sum['passed']*100/os_sum['total']:.1f}%) | "
             f"{os_sum['avg_retries']:.2f} | {os_sum['avg_time']:.2f}s | "
@@ -200,24 +230,62 @@ def main() -> None:
         )
         if ns_sum["total"]:
             md_lines.append(
-                f"| Phase 5c Run {run['run_idx']} (New 5 held-out) | "
+                f"| Phase 5d Run {run['run_idx']} (New 5) | "
                 f"{ns_sum['first_try']}/{ns_sum['total']} ({ns_sum['first_try']*100/ns_sum['total']:.1f}%) | "
                 f"{ns_sum['passed']}/{ns_sum['total']} ({ns_sum['passed']*100/ns_sum['total']:.1f}%) | "
                 f"{ns_sum['avg_retries']:.2f} | {ns_sum['avg_time']:.2f}s | "
                 f"{ns_sum['test_edits']} | `{ns_sum['categories']}` |"
             )
 
-    for run in all_runs:
-        table = Table(title=f"Run {run['run_idx']} Detail ({config.model}, num_ctx={config.num_ctx})")
-        table.add_column("Suite")
-        table.add_column("Module")
-        table.add_column("Result")
-        table.add_column("First Try")
-        table.add_column("Fix Attempts")
-        table.add_column("Test Edited")
-        table.add_column("Time (s)")
-        table.add_column("Failure Category")
+    # Per-module pass count summary table
+    agg_table = Table(title=f"Per-Module Summary Across {n_runs} Runs ({config.model}, num_ctx={config.num_ctx})")
+    agg_table.add_column("Suite")
+    agg_table.add_column("Module")
+    agg_table.add_column("Pass Count")
+    agg_table.add_column("First-Try Count")
+    agg_table.add_column("Test Edits")
+    agg_table.add_column("Avg Retries")
+    agg_table.add_column("Categories")
 
+    md_lines.extend(
+        [
+            "",
+            f"## Per-Module Pass Counts Across {n_runs} Runs",
+            "",
+            "| Suite | Module | Pass Count | First-Try Count | Test Edits | Avg Retries | Avg Time (s) | Categories |",
+            "|---|---|---|---:|---:|---:|---:|---|",
+        ]
+    )
+    for mod_id, items in per_module_rows.items():
+        suite = items[0]["suite"]
+        pass_cnt = sum(1 for x in items if x["passed"])
+        ft_cnt = sum(1 for x in items if x["first_try"])
+        te_cnt = sum(1 for x in items if x["test_edited"])
+        avg_r = round(sum(x["retries"] for x in items) / len(items), 2)
+        avg_t = round(sum(x["elapsed"] for x in items) / len(items), 2)
+        cats = dict(Counter(x["failure_category"] for x in items if x["failure_category"] != "none"))
+        agg_table.add_row(
+            suite,
+            mod_id,
+            f"{pass_cnt}/{len(items)}",
+            f"{ft_cnt}/{len(items)}",
+            str(te_cnt),
+            f"{avg_r:.2f}",
+            str(cats),
+        )
+        md_lines.append(
+            f"| {suite} | `{mod_id}` | {pass_cnt}/{len(items)} | {ft_cnt}/{len(items)} | "
+            f"{te_cnt} | {avg_r:.2f} | {avg_t:.2f} | `{cats}` |"
+        )
+
+    console.print(agg_table)
+    console.print(
+        f"Orig 10 Avg Pass Rate: {orig_agg['passed']}/{orig_agg['total']} ({orig_agg['passed']*100/orig_agg['total']:.1f}%)\n"
+        f"New 5 Avg Pass Rate: {new_agg['passed']}/{new_agg['total']} ({new_agg['passed']*100/new_agg['total']:.1f}%)\n"
+        f"All 15 Avg Pass Rate: {comb_agg['passed']}/{comb_agg['total']} ({comb_agg['passed']*100/comb_agg['total']:.1f}%)"
+    )
+
+    for run in all_runs:
         md_lines.extend(
             [
                 "",
@@ -229,16 +297,6 @@ def main() -> None:
         )
         for r in [*run["orig_rows"], *run["new_rows"]]:
             res_str = "PASS" if r["passed"] else "FAIL"
-            table.add_row(
-                r["suite"],
-                r["module_id"],
-                res_str,
-                "yes" if r["first_try"] else "no",
-                str(r["retries"]),
-                "yes" if r["test_edited"] else "no",
-                f"{r['elapsed']:.2f}",
-                r["failure_category"],
-            )
             note = r["report"].replace("|", "/")[:100]
             md_lines.append(
                 f"| {r['suite']} | `{r['module_id']}` | {res_str} | "
@@ -246,7 +304,6 @@ def main() -> None:
                 f"{'yes' if r['test_edited'] else 'no'} | {r['elapsed']:.2f} | "
                 f"{r['failure_category']} | {note} |"
             )
-        console.print(table)
 
     RESULTS_PATH.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
     console.print(f"\nWrote {RESULTS_PATH}")

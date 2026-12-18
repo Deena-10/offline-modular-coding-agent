@@ -14,5 +14,10 @@ Parse CSV text and compute sum, min, max, and average for a numeric column.
 ## Acceptance criteria
 - summarize_csv parses CSV with header and computes accurate count, total, minimum, maximum, average
 - missing column raises KeyError
-- empty data rows raises ValueError
+- header-only CSV (no data rows) raises ValueError
 - non-numeric cell value raises ValueError
+## Examples
+- summarize_csv("name,score\na,10\nb,20\nc,30\n", "score") -> ColumnSummary(count=3, total=60.0, minimum=10.0, maximum=30.0, average=20.0)
+- summarize_csv("name,score\na,10\n", "missing") -> raises KeyError
+- summarize_csv("name,score\n", "score") -> raises ValueError
+- summarize_csv("name,score\na,abc\n", "score") -> raises ValueError

@@ -17,3 +17,8 @@ Parse simple INI configuration text into sections and key-value string dictionar
 - "key = value" stores stripped key and stripped value under the current section
 - a key=value line before any section header raises IniParseError
 - a malformed line without "=" (and not a section header) raises IniParseError
+## Examples
+- parse_ini("[db]\nhost = localhost\nport = 5432\n") -> {"db": {"host": "localhost", "port": "5432"}}
+- parse_ini("# comment\n; note\n\n[app]\nname=demo\n") -> {"app": {"name": "demo"}}
+- parse_ini("key = value\n") -> raises IniParseError
+- parse_ini("[app]\nbadline\n") -> raises IniParseError

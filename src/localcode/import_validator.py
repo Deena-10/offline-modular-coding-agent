@@ -505,7 +505,7 @@ def find_undefined_names(code: str) -> list[UndefinedNameInfo]:
                 UndefinedNameInfo(
                     name=name,
                     line=line,
-                    message=f"NameError: name '{name}' is not defined (line {line})",
+                    message=f"NameError: name '{name}' is not defined",
                 )
             )
 

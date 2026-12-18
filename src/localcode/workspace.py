@@ -314,6 +314,7 @@ class ModuleSpec(BaseModel):
     interfaces: list[str]
     depends_on: list[str] = Field(default_factory=list)
     acceptance_criteria: list[str]
+    examples: list[str]
     raw_text: str
 
 
@@ -324,6 +325,7 @@ _REQUIRED_SPEC_SECTIONS: tuple[str, ...] = (
     "interfaces",
     "depends on",
     "acceptance criteria",
+    "examples",
 )
 
 
@@ -421,6 +423,12 @@ def parse_module_spec(spec_path: Path, *, module_id: str | None = None) -> Modul
             f"Module spec '{mod_id}' has an empty ## Acceptance criteria section."
         )
 
+    examples = _parse_bullets("\n".join(sections["examples"]))
+    if not (3 <= len(examples) <= 5):
+        raise ModuleSpecError(
+            f"Module spec '{mod_id}' must provide 3-5 items in ## Examples, got {len(examples)}."
+        )
+
     return ModuleSpec(
         module_id=mod_id,
         title=title,
@@ -432,6 +440,7 @@ def parse_module_spec(spec_path: Path, *, module_id: str | None = None) -> Modul
         interfaces=interfaces,
         depends_on=depends_on,
         acceptance_criteria=acceptance_criteria,
+        examples=examples,
         raw_text=raw_text,
     )
 

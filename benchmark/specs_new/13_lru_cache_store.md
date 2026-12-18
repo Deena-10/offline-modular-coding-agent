@@ -18,3 +18,7 @@ Provide a fixed-capacity least-recently-used key-value cache.
 - get returns None when key is absent and refreshes recency when present
 - put inserts or updates key and evicts the least recently used entry when exceeding capacity
 - size returns the current number of stored keys
+## Examples
+- cache = LRUCache(2); cache.put("a", 1); cache.put("b", 2); cache.get("a") -> 1; cache.put("c", 3); cache.get("b") -> None
+- cache.size() -> 2
+- LRUCache(0) -> raises ValueError

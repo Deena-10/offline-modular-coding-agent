@@ -12,6 +12,11 @@ Provide URL slug generation and word-boundary truncation helpers.
 ## Depends on
 - (none)
 ## Acceptance criteria
-- slugify("Hello, World! 2026") returns "hello-world-2026"
-- slugify collapses consecutive separators and strips leading/trailing hyphens
-- truncate_words returns text unchanged if len(text) <= max_chars, otherwise truncates without splitting a word and appends "..." when possible
+- slugify lowercases, replaces runs of non-alphanumeric chars with "-", and strips leading/trailing hyphens
+- truncate_words returns text unchanged if len(text) <= max_chars
+- truncate_words keeps whole words plus "..." within max_chars when possible (never splitting a word)
+## Examples
+- slugify("Hello, World! 2026") -> "hello-world-2026"
+- slugify("  --A__B--  ") -> "a-b"
+- truncate_words("Hello world", 20) -> "Hello world"
+- truncate_words("Hello world from python", 15) -> "Hello world..."

@@ -13,4 +13,10 @@ Validate and normalize email addresses using standard string checks.
 - (none)
 ## Acceptance criteria
 - normalize_email strips surrounding whitespace and lowercases the email
-- validate_email returns True for "User@Example.COM" and False for "", "abc", "a@b", "@example.com", "user@example.", and emails with spaces
+- validate_email returns True for valid emails and False for empty, missing @/domain/TLD, trailing dot, or spaces
+## Examples
+- normalize_email("  User@Example.COM ") -> "user@example.com"
+- validate_email("User@Example.COM") -> True
+- validate_email("a@b") -> False
+- validate_email("user@example.") -> False
+- validate_email("user name@example.com") -> False

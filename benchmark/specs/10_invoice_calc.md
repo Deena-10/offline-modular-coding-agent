@@ -17,3 +17,9 @@ Split invoice line-item model and total calculation across two cooperating files
 - LineItem raises ValueError if quantity <= 0 or unit_price < 0
 - calculate_subtotal returns Decimal("0.00") for empty list and sum of quantity * unit_price quantized to 0.01
 - calculate_total raises ValueError if tax_rate < 0 or tax_rate > 1, otherwise returns subtotal * (1 + tax_rate) quantized to 0.01
+## Examples
+- calculate_subtotal([]) -> Decimal("0.00")
+- calculate_subtotal([LineItem("pen", 2, Decimal("1.50"))]) -> Decimal("3.00")
+- calculate_total([LineItem("pen", 2, Decimal("1.50"))], Decimal("0.10")) -> Decimal("3.30")
+- LineItem("pen", 0, Decimal("1.00")) -> raises ValueError
+- calculate_total([], Decimal("1.5")) -> raises ValueError

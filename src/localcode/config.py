@@ -29,6 +29,7 @@ class LocalCodeConfig(BaseModel):
     ollama_url: str = "http://localhost:11434"
     num_ctx: int = Field(default=6144, ge=512)
     temperature_code: float = Field(default=0.1, ge=0.0, le=2.0)
+    temperature_retry: float = Field(default=0.3, ge=0.0, le=2.0)
     temperature_json: float = Field(default=0.0, ge=0.0, le=2.0)
     keep_alive: str = "30m"
     request_timeout_seconds: float = Field(default=120.0, gt=0.0)

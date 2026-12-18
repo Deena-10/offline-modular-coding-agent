@@ -16,6 +16,7 @@ def test_default_config_values() -> None:
     assert cfg.ollama_url == "http://localhost:11434"
     assert cfg.num_ctx == 6144
     assert cfg.temperature_code == 0.1
+    assert cfg.temperature_retry == 0.3
     assert cfg.temperature_json == 0.0
     assert cfg.keep_alive == "30m"
     assert cfg.test_command == "pytest -q -x"

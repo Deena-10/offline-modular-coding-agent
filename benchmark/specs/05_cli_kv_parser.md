@@ -17,3 +17,8 @@ Parse CLI KEY=VALUE pairs and --flag arguments into structured dictionaries.
 - "host=localhost" sets params["host"] = "localhost"
 - "=bad" or "key=" raises ParseError
 - plain tokens without "--" or "=" go into positional in order
+## Examples
+- parse_cli_args(["--verbose", "host=localhost", "run"]) -> ParsedArgs(flags={"verbose"}, params={"host": "localhost"}, positional=["run"])
+- parse_cli_args(["=bad"]) -> raises ParseError
+- parse_cli_args(["key="]) -> raises ParseError
+- parse_cli_args([]) -> ParsedArgs(flags=set(), params={}, positional=[])

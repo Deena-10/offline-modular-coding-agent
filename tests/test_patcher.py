@@ -13,6 +13,8 @@ from localcode.patcher import (
     PatchNoOpError,
     TestEditRejectedError,
     apply_search_replace,
+    ensure_future_imports_first,
+    merge_test_functions,
     validate_test_edit,
     write_whole_file,
 )
@@ -249,3 +251,60 @@ def test_validate_test_edit_guards() -> None:
         validate_test_edit(orig, orig.replace("assert 1 + 1 == 3", "assert True"))
     with pytest.raises(TestEditRejectedError, match="trivial"):
         validate_test_edit(orig, orig.replace("assert 1 + 1 == 3", "assert 1 == 1"))
+
+
+def test_future_import_ordering_preserved_after_patch_and_write(tmp_path: Path) -> None:
+    import ast
+
+    init_project(tmp_path, add_gitignore=False)
+    ws = Workspace(tmp_path, LocalCodeConfig())
+
+    broken_order = (
+        '"""Module docstring."""\r\n'
+        "import math\r\n"
+        "from __future__ import annotations\r\n\r\n"
+        "def area(r: float) -> float:\r\n"
+        "    return math.pi * r * r\r\n"
+    )
+    fixed = ensure_future_imports_first(broken_order)
+    assert fixed.index("from __future__ import annotations") < fixed.index("import math")
+    assert fixed.index('"""Module docstring."""') < fixed.index("from __future__ import annotations")
+    assert "\r\n" in fixed
+    ast.parse(fixed)
+
+    # Patch inserting an import above `from __future__ import annotations` must still keep __future__ first
+    target = tmp_path / "src" / "fut.py"
+    _write_raw_bytes(target, b"from __future__ import annotations\n\ndef f() -> float:\n    return time.monotonic()\n")
+    patch = (
+        "<<<<<<< SEARCH\n"
+        "from __future__ import annotations\n"
+        "=======\n"
+        "import time\n"
+        "from __future__ import annotations\n"
+        ">>>>>>> REPLACE\n"
+    )
+    apply_search_replace(ws, "src/fut.py", patch)
+    patched = target.read_text(encoding="utf-8")
+    assert patched.index("from __future__ import annotations") < patched.index("import time")
+    ast.parse(patched)
+
+
+def test_merge_test_functions_rewrites_single_named_test() -> None:
+    orig = (
+        "import pytest\n"
+        "from mod import calc\n\n"
+        "def test_ok():\n"
+        "    assert calc(1) == 2\n\n"
+        "def test_bad():\n"
+        "    assert calc(2) == 999\n"
+    )
+    rewritten_only = (
+        "def test_bad():\n"
+        "    assert calc(2) == 4\n"
+    )
+    merged = merge_test_functions(orig, rewritten_only)
+    assert "def test_ok():" in merged
+    assert "assert calc(1) == 2" in merged
+    assert "assert calc(2) == 4" in merged
+    assert "999" not in merged
+    validate_test_edit(orig, merged)

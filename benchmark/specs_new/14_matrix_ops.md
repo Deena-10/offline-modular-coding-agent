@@ -14,3 +14,8 @@ Provide 2D numeric matrix transpose and multiplication with dimension checks.
 ## Acceptance criteria
 - transpose swaps rows and columns for rectangular matrices and raises ValueError on empty or ragged rows
 - matrix_multiply multiplies compatible matrices and raises ValueError when columns of a != rows of b or matrices are empty/ragged
+## Examples
+- transpose([[1, 2, 3], [4, 5, 6]]) -> [[1, 4], [2, 5], [3, 6]]
+- transpose([]) -> raises ValueError
+- matrix_multiply([[1, 2], [3, 4]], [[5, 6], [7, 8]]) -> [[19, 22], [43, 50]]
+- matrix_multiply([[1, 2]], [[1, 2]]) -> raises ValueError

@@ -69,7 +69,11 @@ def _write_two_file_spec(repo: Path) -> Path:
         "- (none)\n"
         "## Acceptance criteria\n"
         "- email must contain @ or ValueError is raised\n"
-        "- get_by_email returns None for unknown email\n",
+        "- get_by_email returns None for unknown email\n"
+        "## Examples\n"
+        "- User('1', 'a@b.com') -> email == 'a@b.com'\n"
+        "- User('1', 'bad') -> raises ValueError\n"
+        "- repo.get_by_email('missing@b.com') -> None\n",
         encoding="utf-8",
     )
     return spec_path
@@ -168,17 +172,18 @@ def test_workflow_repeated_error_hash_triggers_escalation(tmp_path: Path) -> Non
         "## Files\n"
         "- create: src/calc.py\n"
         "- tests: tests/test_calc.py\n"
-        "## Allowed imports\n- typing\n"
+        "## Allowed imports\n- math, typing\n"
         "## Interfaces\n- def add(a: int, b: int) -> int\n"
         "## Depends on\n- (none)\n"
-        "## Acceptance criteria\n- add(2, 3) returns 5\n",
+        "## Acceptance criteria\n- add(2, 3) returns 5\n"
+        "## Examples\n- add(2, 3) -> 5\n- add(0, 0) -> 0\n- add(-1, 1) -> 0\n",
         encoding="utf-8",
     )
     spec = parse_module_spec(spec_path)
 
     fixer_calls: list[str] = []
 
-    def handler(messages: list[dict[str, str]], _meta: dict[str, Any]) -> str:
+    def handler(messages: list[dict[str, str]], meta: dict[str, Any]) -> str:
         sys_msg = messages[0]["content"]
         usr_msg = messages[1]["content"]
 
@@ -186,7 +191,7 @@ def test_workflow_repeated_error_hash_triggers_escalation(tmp_path: Path) -> Non
             return (
                 "```python\n"
                 "def add(a: int, b: int) -> int:\n"
-                "    return a - b  # intentional bug\n"
+                "    return math.floor(a + b)\n"
                 "```"
             )
         if "TARGET TEST FILE: tests/test_calc.py" in usr_msg:
@@ -197,20 +202,30 @@ def test_workflow_repeated_error_hash_triggers_escalation(tmp_path: Path) -> Non
                 "    assert add(2, 3) == 5\n"
                 "```"
             )
-        if "TARGET FILE TO PATCH:" in usr_msg:
-            fixer_calls.append("normal")
-            # Deliberately apply a no-op/still-broken patch so the exact same error hash repeats!
+        if "DEFAULT TARGET FILE TO PATCH:" in usr_msg:
+            fixer_calls.append("patch")
+            assert meta["temperature"] == 0.1
+            # Leave `math` undefined so `error_hash` repeats identically across test runs
+            if "int(math.floor(a + b))" in usr_msg:
+                return (
+                    "<<<<<<< SEARCH\n"
+                    "    return int(math.floor(a + b))\n"
+                    "=======\n"
+                    "    return int(math.floor(a + b)) + 0\n"
+                    ">>>>>>> REPLACE\n"
+                )
             return (
                 "<<<<<<< SEARCH\n"
-                "    return a - b  # intentional bug\n"
+                "    return math.floor(a + b)\n"
                 "=======\n"
-                "    return a - b  # still wrong\n"
+                "    return int(math.floor(a + b))\n"
                 ">>>>>>> REPLACE\n"
             )
         if "TARGET FILE TO REGENERATE:" in usr_msg:
             fixer_calls.append("escalate")
+            assert meta["temperature"] == 0.3
             assert "FAILED APPROACHES:" in usr_msg
-            assert "Change strategy" in sys_msg
+            assert "fresh implementation" in sys_msg
             return (
                 "```python\n"
                 "def add(a: int, b: int) -> int:\n"
@@ -225,10 +240,53 @@ def test_workflow_repeated_error_hash_triggers_escalation(tmp_path: Path) -> Non
 
     assert final_state["status"] == "passing"
     assert final_state["escalated"] is True
-    assert fixer_calls == ["normal", "escalate"]
-    assert final_state["retry_count"] == 2
-    assert len(final_state["error_history"]) == 2
-    assert final_state["error_history"][0] == final_state["error_history"][1]
+    assert fixer_calls == ["patch", "patch", "escalate"]
+    assert final_state["retry_count"] == 3
+    assert final_state["error_history"][-1] == final_state["error_history"][-2]
+
+
+def test_workflow_failed_test_regenerates_from_scratch_at_temp_0_3(tmp_path: Path) -> None:
+    init_project(tmp_path, add_gitignore=False)
+    spec_path = tmp_path / ".agent" / "modules" / "01_sub.md"
+    spec_path.write_text(
+        "# Module: Sub\n"
+        "## Goal\nSubtract two integers.\n"
+        "## Files\n"
+        "- create: src/sub.py\n"
+        "- tests: tests/test_sub.py\n"
+        "## Allowed imports\n- typing\n"
+        "## Interfaces\n- def sub(a: int, b: int) -> int\n"
+        "## Depends on\n- (none)\n"
+        "## Acceptance criteria\n- sub(a, b) returns a - b\n"
+        "## Examples\n- sub(5, 3) -> 2\n- sub(1, 1) -> 0\n- sub(0, 4) -> -4\n",
+        encoding="utf-8",
+    )
+    spec = parse_module_spec(spec_path)
+    regen_prompts: list[tuple[str, float | None]] = []
+
+    def handler(messages: list[dict[str, str]], meta: dict[str, Any]) -> str:
+        usr_msg = messages[-1]["content"]
+        if "TARGET FILE TO WRITE: src/sub.py" in usr_msg:
+            return "```python\ndef sub(a: int, b: int) -> int:\n    return a + b\n```"
+        if "TARGET TEST FILE: tests/test_sub.py" in usr_msg:
+            assert "EXAMPLES" in usr_msg
+            return "```python\nfrom sub import sub\ndef test_sub():\n    assert sub(5, 3) == 2\n```"
+        if "TARGET FILE TO REGENERATE: src/sub.py" in usr_msg:
+            regen_prompts.append((usr_msg, meta["temperature"]))
+            return "```python\ndef sub(a: int, b: int) -> int:\n    return a - b\n```"
+        raise AssertionError(f"Unexpected prompt: {usr_msg[:120]}")
+
+    client = FakeLLMClient(handler)
+    final_state = run_module(tmp_path, spec, client=client, app_config=LocalCodeConfig(), run_name="regen-run")
+    assert final_state["status"] == "passing"
+    assert final_state["retry_count"] == 1
+    assert len(regen_prompts) == 1
+    prompt_txt, temp = regen_prompts[0]
+    assert temp == 0.3
+    assert "EXAMPLES:" in prompt_txt
+    assert "FAILING TEST FUNCTION:" in prompt_txt
+    assert "assert sub(5, 3) == 2" in prompt_txt
+    assert "return a + b" not in prompt_txt  # fresh regeneration does not embed buggy body
 
 
 def test_workflow_marks_failed_after_retry_cap_and_keeps_files(tmp_path: Path) -> None:
@@ -243,20 +301,22 @@ def test_workflow_marks_failed_after_retry_cap_and_keeps_files(tmp_path: Path) -
         "## Allowed imports\n- typing\n"
         "## Interfaces\n- def f() -> int\n"
         "## Depends on\n- (none)\n"
-        "## Acceptance criteria\n- f() returns 1\n",
+        "## Acceptance criteria\n- f() returns 1\n"
+        "## Examples\n- f() -> 1\n- f() -> 1\n- f() -> 1\n",
         encoding="utf-8",
     )
     spec = parse_module_spec(spec_path)
+    attempt = 0
 
     def handler(messages: list[dict[str, str]], _meta: dict[str, Any]) -> str:
-        usr_msg = messages[1]["content"]
+        nonlocal attempt
+        usr_msg = messages[-1]["content"]
         if "TARGET FILE TO WRITE: src/broken.py" in usr_msg:
             return "```python\ndef f() -> int:\n    return 0\n```"
         if "TARGET TEST FILE: tests/test_broken.py" in usr_msg:
             return "```python\nfrom broken import f\ndef test_f():\n    assert f() == 1\n```"
-        if "TARGET FILE TO PATCH:" in usr_msg:
-            return "<<<<<<< SEARCH\n    return 0\n=======\n    return -1\n>>>>>>> REPLACE"
-        return "```python\ndef f() -> int:\n    return -2\n```"
+        attempt += 1
+        return f"```python\ndef f() -> int:\n    return -{attempt}\n```"
 
     client = FakeLLMClient(handler)
     cfg = LocalCodeConfig(num_ctx=6144, max_fix_retries=2)
@@ -281,7 +341,8 @@ def test_workflow_undeclared_import_marks_needs_user(tmp_path: Path) -> None:
         "## Allowed imports\n- typing\n"
         "## Interfaces\n- def run() -> None\n"
         "## Depends on\n- (none)\n"
-        "## Acceptance criteria\n- run works\n",
+        "## Acceptance criteria\n- run works\n"
+        "## Examples\n- run() -> None\n- run() -> None\n- run() -> None\n",
         encoding="utf-8",
     )
     spec = parse_module_spec(spec_path)
@@ -309,7 +370,8 @@ def test_workflow_pretest_undefined_name_goes_to_fixer_and_noop_retried(tmp_path
         "## Allowed imports\n- time\n"
         "## Interfaces\n- def now() -> float\n"
         "## Depends on\n- (none)\n"
-        "## Acceptance criteria\n- now returns a float\n",
+        "## Acceptance criteria\n- now returns a float\n"
+        "## Examples\n- isinstance(now(), float) -> True\n- now() >= 0 -> True\n- now() <= now() -> True\n",
         encoding="utf-8",
     )
     spec = parse_module_spec(spec_path)
@@ -323,7 +385,6 @@ def test_workflow_pretest_undefined_name_goes_to_fixer_and_noop_retried(tmp_path
             return "```python\nfrom clock import now\ndef test_now():\n    assert isinstance(now(), float)\n```"
         if "DEFAULT TARGET FILE TO PATCH: src/clock.py" in usr_msg:
             fixer_prompts.append(usr_msg)
-            # First format attempt emits a no-op patch -> must be rejected!
             return (
                 "<<<<<<< SEARCH\n"
                 "def now() -> float:\n"
@@ -360,7 +421,8 @@ def test_workflow_test_edit_guard_allows_one_valid_edit_and_blocks_second(tmp_pa
         "## Allowed imports\n- typing\n"
         "## Interfaces\n- def double(x: int) -> int\n"
         "## Depends on\n- (none)\n"
-        "## Acceptance criteria\n- double(3) returns 6\n",
+        "## Acceptance criteria\n- double(3) returns 6\n"
+        "## Examples\n- double(3) -> 6\n- double(0) -> 0\n- double(-2) -> -4\n",
         encoding="utf-8",
     )
     spec = parse_module_spec(spec_path)
@@ -376,42 +438,40 @@ def test_workflow_test_edit_guard_allows_one_valid_edit_and_blocks_second(tmp_pa
                 "```python\n"
                 "from double import double\n"
                 "def test_double():\n"
-                "    assert double(3) == 999\n"  # contradicts spec
-                "    assert double(0) == 111\n"  # still wrong after 1st edit
+                "    assert double(3) == 999\n"
+                "    assert double(0) == 111\n"
                 "```"
             )
         if "Patch rejected:" in usr_msg:
-            # Fallback to fixing production or valid test edit depending on which attempt
             if "Test edit limit" in usr_msg:
-                return "<<<<<<< SEARCH\n    return x * 2\n=======\n    return x * 2 + 1\n>>>>>>> REPLACE"
+                return "```python\ndef double(x: int) -> int:\n    return x * 2 + 1\n```"
+            # Rewrite just the test function with the same name -> merged cleanly!
             return (
                 "FILE: tests/test_double.py\n"
-                "<<<<<<< SEARCH\n"
-                "    assert double(3) == 999\n"
-                "=======\n"
+                "```python\n"
+                "def test_double():\n"
                 "    assert double(3) == 6\n"
-                ">>>>>>> REPLACE"
+                "    assert double(0) == 111\n"
+                "```"
             )
-        if "DEFAULT TARGET FILE TO PATCH:" in usr_msg or "DEFAULT TARGET FILE TO REGENERATE:" in usr_msg:
+        if "TARGET FILE TO REGENERATE:" in usr_msg:
             attempt += 1
             if attempt == 1:
-                # Try trivializing test first -> must be rejected by validate_test_edit!
                 return (
                     "FILE: tests/test_double.py\n"
-                    "<<<<<<< SEARCH\n"
-                    "    assert double(3) == 999\n"
-                    "=======\n"
+                    "```python\n"
+                    "def test_double():\n"
                     "    assert True\n"
-                    ">>>>>>> REPLACE"
+                    "    assert 1 == 1\n"
+                    "```"
                 )
-            # Second fix attempt tries editing test file again -> blocked by 1-per-module limit!
             return (
                 "FILE: tests/test_double.py\n"
-                "<<<<<<< SEARCH\n"
-                "    assert double(0) == 111\n"
-                "=======\n"
+                "```python\n"
+                "def test_double():\n"
+                "    assert double(3) == 6\n"
                 "    assert double(0) == 0\n"
-                ">>>>>>> REPLACE"
+                "```"
             )
         raise AssertionError(f"Unexpected prompt: {usr_msg[:120]}")
 
