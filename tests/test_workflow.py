@@ -485,3 +485,128 @@ def test_workflow_test_edit_guard_allows_one_valid_edit_and_blocks_second(tmp_pa
     test_edit_logs = list(log_dir.glob("*_test_edit.txt"))
     assert len(test_edit_logs) == 1
     assert "assert double(3) == 6" in test_edit_logs[0].read_text(encoding="utf-8")
+
+
+def test_later_module_receives_earlier_signatures_within_4000_budget(tmp_path: Path) -> None:
+    from localcode.budget import estimate_tokens
+
+    init_project(tmp_path, add_gitignore=False)
+    spec1_path = tmp_path / ".agent" / "modules" / "01_user.md"
+    spec1_path.write_text(
+        "# Module: User\n"
+        "## Goal\nDefine User dataclass.\n"
+        "## Files\n"
+        "- create: src/app/user.py\n"
+        "- tests: tests/test_user.py\n"
+        "## Allowed imports\n- dataclasses, typing\n"
+        "## Interfaces\n- class User(id: str, email: str)\n"
+        "## Depends on\n- (none)\n"
+        "## Acceptance criteria\n- User stores id and email\n"
+        "## Examples\n"
+        "- User('1', 'a@b.com').id -> '1'\n"
+        "- User('1', 'a@b.com').email -> 'a@b.com'\n"
+        "- User('2', 'x@y.com') != User('1', 'a@b.com')\n",
+        encoding="utf-8",
+    )
+    spec2_path = tmp_path / ".agent" / "modules" / "02_repo.md"
+    spec2_path.write_text(
+        "# Module: User Repo\n"
+        "## Goal\nStore User objects by id.\n"
+        "## Files\n"
+        "- create: src/app/repo.py\n"
+        "- tests: tests/test_repo.py\n"
+        "## Allowed imports\n- app.user, typing\n"
+        "## Interfaces\n- class UserRepo with save(user: User) -> None and get(user_id: str) -> User | None\n"
+        "## Depends on\n- 01_user\n"
+        "## Acceptance criteria\n- save stores user and get retrieves by user.id\n"
+        "## Examples\n"
+        "- repo.save(User('1', 'a@b.com')); repo.get('1').email -> 'a@b.com'\n"
+        "- repo.get('missing') -> None\n"
+        "- repo.save(User('1', 'new@b.com')); repo.get('1').email -> 'new@b.com'\n",
+        encoding="utf-8",
+    )
+
+    mod2_prompts: list[str] = []
+
+    def handler(messages: list[dict[str, str]], _meta: dict[str, Any]) -> str:
+        full_prompt = messages[0]["content"] + "\n\n" + messages[1]["content"]
+        usr_msg = messages[1]["content"]
+        if "TARGET FILE TO WRITE: src/app/user.py" in usr_msg:
+            return (
+                "```python\n"
+                "from dataclasses import dataclass\n\n"
+                "@dataclass(frozen=True)\n"
+                "class User:\n"
+                "    id: str\n"
+                "    email: str\n"
+                "```"
+            )
+        if "TARGET TEST FILE: tests/test_user.py" in usr_msg:
+            return (
+                "```python\n"
+                "from app.user import User\n"
+                "def test_user():\n"
+                "    assert User('1', 'a@b.com').id == '1'\n"
+                "```"
+            )
+        if "TARGET FILE TO WRITE: src/app/repo.py" in usr_msg:
+            mod2_prompts.append(full_prompt)
+            return (
+                "```python\n"
+                "from app.user import User\n\n"
+                "class UserRepo:\n"
+                "    def __init__(self) -> None:\n"
+                "        self._items: dict[str, User] = {}\n"
+                "    def save(self, user: User) -> None:\n"
+                "        self._items[user.id] = user\n"
+                "    def get(self, user_id: str) -> User | None:\n"
+                "        return self._items.get(user_id)\n"
+                "```"
+            )
+        if "TARGET TEST FILE: tests/test_repo.py" in usr_msg:
+            return (
+                "```python\n"
+                "from app.user import User\n"
+                "from app.repo import UserRepo\n"
+                "def test_repo():\n"
+                "    r = UserRepo()\n"
+                "    r.save(User('1', 'a@b.com'))\n"
+                "    assert r.get('1').email == 'a@b.com'\n"
+                "    assert r.get('missing') is None\n"
+                "```"
+            )
+        raise AssertionError(f"Unexpected prompt: {usr_msg[:120]}")
+
+    client = FakeLLMClient(handler)
+    cfg = LocalCodeConfig(num_ctx=6144)
+
+    s1 = run_module(tmp_path, parse_module_spec(spec1_path), client=client, app_config=cfg, run_name="p7")
+    assert s1["status"] == "passing"
+
+    # Inject 40 large extra entries into context_map.json to exercise 4000-token budget packing
+    cm_path = tmp_path / ".agent" / "context_map.json"
+    cm = json.loads(cm_path.read_text(encoding="utf-8"))
+    assert "src/app/user.py" in cm
+    for i in range(40):
+        cm[f"src/app/noise_{i}.py"] = {
+            "module": f"app.noise_{i}",
+            "hash": f"h{i}",
+            "classes": [],
+            "functions": [
+                {"name": f"fn_{i}_{j}", "signature": f"def fn_{i}_{j}(x: str, y: int) -> str"}
+                for j in range(8)
+            ],
+            "constants": [],
+        }
+    cm_path.write_text(json.dumps(cm), encoding="utf-8")
+
+    s2 = run_module(tmp_path, parse_module_spec(spec2_path), client=client, app_config=cfg, run_name="p7")
+    assert s2["status"] == "passing"
+    assert len(mod2_prompts) == 1
+    assert "class User:" in mod2_prompts[0]
+    assert "email: str" in mod2_prompts[0]
+    assert estimate_tokens(mod2_prompts[0]) <= 4000
+
+    cm_after = json.loads(cm_path.read_text(encoding="utf-8"))
+    assert "src/app/user.py" in cm_after
+    assert "src/app/repo.py" in cm_after

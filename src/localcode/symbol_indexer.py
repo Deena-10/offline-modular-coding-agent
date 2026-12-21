@@ -1,15 +1,36 @@
-"""Minimal AST-based symbol indexer for Python signatures and .agent/context_map.json."""
+"""AST-based symbol indexer with SHA-256 hash-based incremental .agent/context_map.json updates."""
 
 from __future__ import annotations
 
 import ast
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel, Field
+
+from localcode.config import DEFAULT_EXCLUDE
 from localcode.workspace import resolve_in_jail
+
+_PUBLIC_DUNDERS: frozenset[str] = frozenset(
+    {"__init__", "__post_init__", "__len__", "__iter__", "__getitem__", "__call__"}
+)
+
+
+class IndexUpdateResult(BaseModel):
+    """Outcome of an incremental context_map.json update."""
+
+    context_map: dict[str, Any] = Field(default_factory=dict)
+    reparsed_files: list[str] = Field(default_factory=list)
+    skipped_files: list[str] = Field(default_factory=list)
+    removed_files: list[str] = Field(default_factory=list)
+
+
+def compute_file_hash(file_path: Path) -> str:
+    """Compute SHA-256 hex digest of a file's bytes."""
+    return hashlib.sha256(file_path.read_bytes()).hexdigest()
 
 
 def _derive_module_name(rel_path: Path, source_dirs: Sequence[str]) -> str:
@@ -71,17 +92,19 @@ def index_python_file(
     project_root: Path,
     *,
     source_dirs: Sequence[str] = ("src",),
+    content_hash: str | None = None,
 ) -> dict[str, Any]:
     """Extract module path, classes, top-level functions, constants, and imports using ast."""
     root = project_root.resolve()
     resolved = resolve_in_jail(root, file_path)
     rel = resolved.relative_to(root)
-    source = resolved.read_text(encoding="utf-8")
-    content_hash = hashlib.sha256(source.encode("utf-8")).hexdigest()
+    raw_bytes = resolved.read_bytes()
+    digest = content_hash or hashlib.sha256(raw_bytes).hexdigest()
+    source = raw_bytes.decode("utf-8")
 
     entry: dict[str, Any] = {
         "module": _derive_module_name(rel, source_dirs),
-        "hash": content_hash,
+        "hash": digest,
         "classes": [],
         "functions": [],
         "constants": [],
@@ -106,10 +129,14 @@ def index_python_file(
             fields: list[str] = []
             for item in node.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    if not item.name.startswith("_") or item.name in {"__init__", "__post_init__"}:
+                    if not item.name.startswith("_") or item.name in _PUBLIC_DUNDERS:
                         methods.append(_format_signature(item))
                 elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
                     fields.append(f"{item.target.id}: {ast.unparse(item.annotation)}")
+                elif isinstance(item, ast.Assign):
+                    for tgt in item.targets:
+                        if isinstance(tgt, ast.Name) and tgt.id.isupper():
+                            fields.append(f"{tgt.id} = {ast.unparse(item.value)}")
             bases = [ast.unparse(b) for b in node.bases]
             entry["classes"].append(
                 {
@@ -147,31 +174,178 @@ def load_context_map(project_root: Path) -> dict[str, Any]:
     return loaded if isinstance(loaded, dict) else {}
 
 
-def update_context_map(
+def _discover_source_python_files(
     project_root: Path,
-    files: Sequence[Path | str],
+    source_dirs: Sequence[str],
+    exclude: Sequence[str],
+) -> list[Path]:
+    root = project_root.resolve()
+    excluded = set(exclude)
+    roots = [root / d for d in source_dirs if (root / d).is_dir()]
+    if not roots:
+        roots = [root]
+
+    discovered: list[Path] = []
+    seen: set[Path] = set()
+    for base in roots:
+        for path in sorted(base.rglob("*.py")):
+            resolved = path.resolve()
+            if resolved in seen:
+                continue
+            rel = resolved.relative_to(root)
+            if any(part in excluded for part in rel.parts):
+                continue
+            seen.add(resolved)
+            discovered.append(resolved)
+    return discovered
+
+
+def update_context_map_incremental(
+    project_root: Path,
+    files: Sequence[Path | str] | None = None,
     *,
     source_dirs: Sequence[str] = ("src",),
-) -> dict[str, Any]:
-    """Re-index changed Python files and write .agent/context_map.json."""
+    exclude: Sequence[str] = DEFAULT_EXCLUDE,
+    prune_deleted: bool = False,
+) -> IndexUpdateResult:
+    """Incrementally update .agent/context_map.json, re-parsing only changed hashes."""
     root = project_root.resolve()
     context_map = load_context_map(root)
 
-    for file_item in files:
+    targets: Sequence[Path | str]
+    if files is None:
+        targets = _discover_source_python_files(root, source_dirs, exclude)
+    else:
+        targets = files
+
+    reparsed: list[str] = []
+    skipped: list[str] = []
+    removed: list[str] = []
+
+    for file_item in targets:
         resolved = resolve_in_jail(root, file_item)
         if not resolved.is_file() or resolved.suffix != ".py":
             continue
         rel_key = resolved.relative_to(root).as_posix()
-        context_map[rel_key] = index_python_file(resolved, root, source_dirs=source_dirs)
+        content_hash = compute_file_hash(resolved)
+
+        existing = context_map.get(rel_key)
+        if isinstance(existing, dict) and existing.get("hash") == content_hash:
+            skipped.append(rel_key)
+            continue
+
+        context_map[rel_key] = index_python_file(
+            resolved,
+            root,
+            source_dirs=source_dirs,
+            content_hash=content_hash,
+        )
+        reparsed.append(rel_key)
+
+    if prune_deleted:
+        for key in list(context_map):
+            try:
+                candidate = resolve_in_jail(root, key)
+                exists = candidate.is_file()
+            except ValueError:
+                exists = False
+            if not exists:
+                del context_map[key]
+                removed.append(key)
 
     cm_path = resolve_in_jail(root, ".agent/context_map.json")
-    cm_path.parent.mkdir(parents=True, exist_ok=True)
-    cm_path.write_text(json.dumps(context_map, indent=2) + "\n", encoding="utf-8")
-    return context_map
+    if reparsed or removed or not cm_path.is_file():
+        cm_path.parent.mkdir(parents=True, exist_ok=True)
+        cm_path.write_text(json.dumps(context_map, indent=2) + "\n", encoding="utf-8")
+
+    return IndexUpdateResult(
+        context_map=context_map,
+        reparsed_files=reparsed,
+        skipped_files=skipped,
+        removed_files=removed,
+    )
+
+
+def update_context_map(
+    project_root: Path,
+    files: Sequence[Path | str] | None = None,
+    *,
+    source_dirs: Sequence[str] = ("src",),
+    exclude: Sequence[str] = DEFAULT_EXCLUDE,
+    prune_deleted: bool = False,
+) -> dict[str, Any]:
+    """Re-index only files whose hash changed and return updated context_map."""
+    return update_context_map_incremental(
+        project_root,
+        files,
+        source_dirs=source_dirs,
+        exclude=exclude,
+        prune_deleted=prune_deleted,
+    ).context_map
+
+
+def select_relevant_signatures(
+    context_map: Mapping[str, Any],
+    *,
+    allowed_imports: Sequence[str] = (),
+    target_files: Sequence[str] = (),
+    reference_text: str = "",
+    extra_entries: Mapping[str, dict[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Select context_map entries touched, imported, or referenced by a module, ordered by relevance."""
+    merged: dict[str, dict[str, Any]] = {}
+    for k, v in context_map.items():
+        if isinstance(v, dict):
+            merged[k] = v
+    if extra_entries:
+        for k, v in extra_entries.items():
+            merged[k] = v
+
+    if not merged:
+        return {}
+
+    target_set = {p.replace("\\", "/") for p in target_files}
+    import_tokens: set[str] = set()
+    for raw in allowed_imports:
+        cleaned = raw.split("(")[0].strip()
+        for part in cleaned.split(","):
+            tok = part.strip()
+            if tok:
+                import_tokens.add(tok)
+                import_tokens.add(tok.split(".")[0])
+
+    extra_keys = set(extra_entries or {})
+    matched: dict[str, dict[str, Any]] = {}
+    others: dict[str, dict[str, Any]] = {}
+
+    for rel_key, entry in merged.items():
+        mod = str(entry.get("module", ""))
+        mod_top = mod.split(".")[0] if mod else ""
+        symbol_names = (
+            [str(c.get("name", "")) for c in entry.get("classes", []) if isinstance(c, dict)]
+            + [str(f.get("name", "")) for f in entry.get("functions", []) if isinstance(f, dict)]
+            + [str(k) for k in entry.get("constants", [])]
+        )
+        is_direct = (
+            rel_key in extra_keys
+            or rel_key in target_set
+            or (mod and (mod in import_tokens or mod_top in import_tokens))
+            or (mod and mod in reference_text)
+            or any(sym and sym in reference_text for sym in symbol_names)
+        )
+        if is_direct:
+            matched[rel_key] = entry
+        else:
+            others[rel_key] = entry
+
+    # Put directly relevant entries first, followed by remaining entries (budget packer trims lower tail)
+    if matched:
+        return {**matched, **others}
+    return merged
 
 
 def format_signatures_for_prompt(
-    entries: dict[str, dict[str, Any]],
+    entries: Mapping[str, Mapping[str, Any]],
 ) -> str:
     """Format context_map entries into concise public signature text (no bodies)."""
     lines: list[str] = []

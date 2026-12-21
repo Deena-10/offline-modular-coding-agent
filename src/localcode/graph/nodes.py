@@ -58,6 +58,7 @@ from localcode.symbol_indexer import (
     format_signatures_for_prompt,
     index_python_file,
     load_context_map,
+    select_relevant_signatures,
     update_context_map,
 )
 from localcode.test_runner import ErrorItem, TestResult, compute_error_hash, run_tests
@@ -192,6 +193,27 @@ def _extract_failing_test_function(
     return f"# {target_test}\n" + _extract_code_snippet(resolved, err_line)
 
 
+def _build_relevant_signatures(
+    project_root: Path,
+    spec: ModuleSpec,
+    written_signatures: dict[str, dict[str, Any]],
+    *,
+    exclude_path: str | None = None,
+) -> str:
+    context_map = load_context_map(project_root)
+    ref_text = "\n".join([spec.goal, *spec.interfaces, *spec.acceptance_criteria, *spec.examples])
+    selected = select_relevant_signatures(
+        context_map,
+        allowed_imports=spec.allowed_imports,
+        target_files=[pf.path for pf in spec.production_files],
+        reference_text=ref_text,
+        extra_entries=written_signatures,
+    )
+    if exclude_path:
+        selected = {k: v for k, v in selected.items() if k != exclude_path}
+    return format_signatures_for_prompt(selected)
+
+
 def _format_deps_and_allowed(spec: ModuleSpec, project_root: Path) -> str:
     deps = parse_project_dependencies(project_root)
     lines = ["ALLOWED IMPORTS (from spec):"]
@@ -285,8 +307,7 @@ def coder_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     existing_text = target_resolved.read_text(encoding="utf-8") if target_resolved.is_file() else ""
 
     context_map = load_context_map(root)
-    merged_sigs: dict[str, dict[str, Any]] = {**context_map, **state.get("written_signatures", {})}
-    sig_text = format_signatures_for_prompt(merged_sigs)
+    sig_text = _build_relevant_signatures(root, spec, state.get("written_signatures", {}))
 
     sections = [
         ContextSection(priority=PRIORITY_SYSTEM, name="system", content=CODER_SYSTEM_PROMPT, trimmable=False),
@@ -427,7 +448,7 @@ def tester_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     log_dir = Path(state["log_dir"])
     step = state["step_counter"]
 
-    sig_text = format_signatures_for_prompt(state.get("written_signatures", {}))
+    sig_text = _build_relevant_signatures(root, spec, state.get("written_signatures", {}))
     if not sig_text:
         sig_text = "\n".join(f"- {i}" for i in spec.interfaces)
 
@@ -722,8 +743,12 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     err_line = first_err.get("line") if str(first_err.get("file", "")).replace("\\", "/") == target_rel else None
     snippet = _extract_code_snippet(target_resolved, err_line)
     failing_test_body = _extract_failing_test_function(root, test_paths, first_err)
-    other_sigs = {k: v for k, v in state.get("written_signatures", {}).items() if k != target_rel}
-    sigs_text = format_signatures_for_prompt(other_sigs)
+    sigs_text = _build_relevant_signatures(
+        root,
+        spec,
+        state.get("written_signatures", {}),
+        exclude_path=target_rel,
+    )
     interfaces_text = "\n".join(f"- {i}" for i in spec.interfaces)
     acceptance_text = "\n".join(f"- {c}" for c in spec.acceptance_criteria)
     examples_text = "\n".join(f"- {ex}" for ex in spec.examples)
@@ -978,7 +1003,12 @@ def finalizer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
 
     if status == "passing":
         prod_paths = [pf.path for pf in spec.production_files if workspace.resolve(pf.path).is_file()]
-        update_context_map(root, prod_paths, source_dirs=app_config.source_dirs)
+        update_context_map(
+            root,
+            prod_paths,
+            source_dirs=app_config.source_dirs,
+            exclude=app_config.exclude,
+        )
 
         commit_sha = ""
         if is_git_repo(root):
