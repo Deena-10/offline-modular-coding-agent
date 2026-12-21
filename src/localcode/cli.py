@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import typer
+import yaml
 from pydantic import BaseModel
 from rich.console import Console
 from rich.table import Table
@@ -23,6 +24,7 @@ from localcode.sandbox import (
     SandboxError,
     build_sandbox_image,
     check_docker_daemon,
+    check_non_throwaway_project,
     check_rebuild_needed,
     docker_image_exists,
     resolve_docker_image,
@@ -442,9 +444,29 @@ def init(
     if result.gitignore_updated:
         console.print("  updated: .gitignore (added .agent/)")
 
+    config_path = result.agent_dir / "config.yaml"
+    if config_path.is_file() and (config_path in result.created_files or force):
+        try:
+            enable_docker = typer.confirm(
+                "Enable Docker sandbox (sandbox: docker) for isolated test runs?",
+                default=False,
+            )
+        except (typer.Abort, EOFError):
+            enable_docker = False
+        if enable_docker:
+            cfg_dict = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+            if isinstance(cfg_dict, dict):
+                cfg_dict["sandbox"] = "docker"
+                config_path.write_text(yaml.safe_dump(cfg_dict, sort_keys=False), encoding="utf-8")
+                console.print(
+                    "  updated: .agent/config.yaml (enabled sandbox: docker; run `localcode sandbox build`)"
+                )
+
     if not skip_check:
         config = load_config(result.project_root)
-        table, all_ok = _run_hardware_check(config, skip_prompt=not prompt_check)
+        table, all_ok = _run_hardware_check(
+            config, skip_prompt=not prompt_check, project_root=result.project_root
+        )
         console.print(table)
         if not all_ok:
             console.print(
@@ -473,6 +495,14 @@ def run(
     """Run one module or all pending modules (01_*..NN_*) end-to-end."""
     project_root = Path.cwd().resolve()
     config = load_config(project_root)
+
+    if config.sandbox == "none":
+        non_throwaway, reason = check_non_throwaway_project(project_root)
+        if non_throwaway:
+            console.print(
+                f"[yellow]WARNING:[/yellow] Running with sandbox: none on a non-throwaway project "
+                f"({reason}). Tests execute directly on your host; consider enabling `sandbox: docker`."
+            )
 
     def _confirm_dirty(reason: str) -> bool:
         if yes_dirty:

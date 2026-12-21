@@ -88,6 +88,23 @@ def get_head_commit(project_root: Path) -> str:
     return res.stdout.strip()
 
 
+def has_git_remote(project_root: Path) -> bool:
+    """Return True if at least one git remote is configured."""
+    res = _run_git(project_root, ["remote"], check=False)
+    return res.returncode == 0 and bool(res.stdout.strip())
+
+
+def get_commit_count(project_root: Path) -> int:
+    """Return the number of commits reachable from HEAD (0 if unborn or non-repo)."""
+    res = _run_git(project_root, ["rev-list", "--count", "HEAD"], check=False)
+    if res.returncode != 0:
+        return 0
+    try:
+        return int(res.stdout.strip())
+    except ValueError:
+        return 0
+
+
 def _normalize_run_branch(run_name: str) -> str:
     cleaned = run_name.strip()
     if not cleaned or ".." in cleaned or not _BRANCH_SAFE_RE.match(cleaned):

@@ -245,7 +245,7 @@ def build_docker_run_args(
     *,
     container_name: str,
 ) -> list[str]:
-    """Wrap inner test command as a docker run argument list (never shell=True)."""
+    """Wrap inner test command as a hardened docker run argument list (never shell=True)."""
     root = project_root.resolve()
     image_name = resolve_docker_image(config, root)
     cpus_str = (
@@ -254,7 +254,7 @@ def build_docker_run_args(
         else str(config.docker_cpus)
     )
     pythonpath = build_container_pythonpath(config.source_dirs)
-    return [
+    args = [
         "docker",
         "run",
         "--rm",
@@ -266,12 +266,60 @@ def build_docker_run_args(
         config.docker_memory,
         "--cpus",
         cpus_str,
+        "--pids-limit",
+        "256",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
         "-e",
         f"PYTHONPATH={pythonpath}",
         "-v",
         f"{root}:{CONTAINER_WORKDIR}",
-        "-w",
-        CONTAINER_WORKDIR,
-        image_name,
-        *inner_args,
     ]
+
+    git_path = root / ".git"
+    if git_path.exists():
+        args.extend(["-v", f"{git_path.resolve()}:{CONTAINER_WORKDIR}/.git:ro"])
+
+    agent_dir = root / ".agent"
+    if agent_dir.is_dir():
+        sandbox_tmp = agent_dir / "sandbox" / "tmp"
+        sandbox_tmp.mkdir(parents=True, exist_ok=True)
+        args.extend(["-v", f"{agent_dir.resolve()}:{CONTAINER_WORKDIR}/.agent:ro"])
+        args.extend(["-v", f"{sandbox_tmp.resolve()}:{CONTAINER_WORKDIR}/.agent/sandbox/tmp"])
+
+    args.extend(["-w", CONTAINER_WORKDIR, image_name, *inner_args])
+    return args
+
+
+def check_non_throwaway_project(project_root: Path) -> tuple[bool, str]:
+    """Return (is_non_throwaway, reason) when a project looks real rather than scratch/throwaway."""
+    import tempfile
+
+    from localcode.git_ops import get_commit_count, has_git_remote, is_git_repo
+
+    root = project_root.resolve()
+    name_lower = root.name.lower()
+    if any(tok in name_lower for tok in ("throwaway", "scratch", "sandbox_test")):
+        return False, ""
+
+    temp_base = Path(tempfile.gettempdir()).resolve()
+    if root.is_relative_to(temp_base):
+        return False, ""
+
+    if is_git_repo(root):
+        if has_git_remote(root):
+            return True, "project has configured git remote(s)"
+        if get_commit_count(root) > 1:
+            return True, "project has multiple git commits"
+
+    # Existing non-empty project codebase indicators (source dirs with code files or manifest)
+    for manifest in ("pyproject.toml", "requirements.txt", "package.json", "pom.xml"):
+        if (root / manifest).is_file():
+            return True, f"project contains {manifest}"
+    src_dir = root / "src"
+    if src_dir.is_dir() and any(src_dir.rglob("*.py")):
+        return True, "project contains existing source files in src/"
+
+    return False, ""

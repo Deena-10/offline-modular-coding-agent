@@ -38,6 +38,7 @@ def test_build_test_command_docker_args_and_path_translation(tmp_path: Path) -> 
         docker_network="none",
         source_dirs=["src"],
     )
+    (tmp_path / ".git").mkdir()
     (tmp_path / ".agent" / "sandbox" / "tmp").mkdir(parents=True)
     host_xml = tmp_path / ".agent" / "sandbox" / "tmp" / "report.xml"
 
@@ -53,7 +54,13 @@ def test_build_test_command_docker_args_and_path_translation(tmp_path: Path) -> 
     assert "--network" in cmd and cmd[cmd.index("--network") + 1] == "none"
     assert "--memory" in cmd and cmd[cmd.index("--memory") + 1] == "2g"
     assert "--cpus" in cmd and cmd[cmd.index("--cpus") + 1] == "2"
-    assert "-v" in cmd and cmd[cmd.index("-v") + 1] == f"{tmp_path.resolve()}:/app"
+    assert "--pids-limit" in cmd and cmd[cmd.index("--pids-limit") + 1] == "256"
+    assert "--cap-drop" in cmd and cmd[cmd.index("--cap-drop") + 1] == "ALL"
+    assert "--security-opt" in cmd and cmd[cmd.index("--security-opt") + 1] == "no-new-privileges"
+    assert "-v" in cmd and f"{tmp_path.resolve()}:/app" in cmd
+    assert f"{(tmp_path / '.git').resolve()}:/app/.git:ro" in cmd
+    assert f"{(tmp_path / '.agent').resolve()}:/app/.agent:ro" in cmd
+    assert f"{(tmp_path / '.agent' / 'sandbox' / 'tmp').resolve()}:/app/.agent/sandbox/tmp" in cmd
     assert "-w" in cmd and cmd[cmd.index("-w") + 1] == "/app"
     assert "-e" in cmd and cmd[cmd.index("-e") + 1] == "PYTHONPATH=/app:/app/src"
     assert "--junitxml=/app/.agent/sandbox/tmp/report.xml" in cmd
@@ -151,8 +158,13 @@ def docker_project_on_d() -> Generator[tuple[Path, str], None, None]:
 
     image_name = default_docker_image_name(proj)
     try:
+        subprocess.run(["git", "init"], cwd=str(proj), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=str(proj), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=str(proj), check=True, capture_output=True)
         (proj / "requirements.txt").write_text("# stdlib + pytest in image\n", encoding="utf-8")
-        init_project(proj, add_gitignore=False)
+        init_project(proj, add_gitignore=True)
+        subprocess.run(["git", "add", "."], cwd=str(proj), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(proj), check=True, capture_output=True)
         cfg = LocalCodeConfig(sandbox="docker", docker_image=image_name, timeout_seconds=10)
         build_res = build_sandbox_image(proj, cfg)
         assert build_res.image_name == image_name
@@ -279,3 +291,114 @@ def test_real_docker_timeout_kills_container_and_leaves_none_running(
     assert res.passed is False
     assert res.category == "timeout"
     assert container_exists(fixed_name) is False
+
+
+def test_real_docker_protects_git_and_agent_while_allowing_sandbox_tmp(
+    docker_project_on_d: tuple[Path, str],
+) -> None:
+    proj, image_name = docker_project_on_d
+    (proj / "tests").mkdir(parents=True, exist_ok=True)
+    status_before = (proj / ".agent" / "status.json").read_text(encoding="utf-8")
+    head_before = (proj / ".git" / "HEAD").read_text(encoding="utf-8")
+
+    # Test verifies attempts to mutate .git and .agent/status.json fail with Read-only/Permission error
+    (proj / "tests" / "test_calc.py").write_text(
+        "from pathlib import Path\n"
+        "import pytest\n\n"
+        "def test_ro_mounts_enforced() -> None:\n"
+        "    with pytest.raises(OSError):\n"
+        "        Path('/app/.git/pwned.txt').write_text('x', encoding='utf-8')\n"
+        "    with pytest.raises(OSError):\n"
+        "        Path('/app/.agent/status.json').write_text('{\"pwned\": true}', encoding='utf-8')\n"
+        "    probe = Path('/app/.agent/sandbox/tmp/writable_probe.txt')\n"
+        "    probe.write_text('ok', encoding='utf-8')\n"
+        "    assert probe.read_text(encoding='utf-8') == 'ok'\n"
+        "    probe.unlink()\n",
+        encoding="utf-8",
+    )
+    docker_cfg = LocalCodeConfig(sandbox="docker", docker_image=image_name, timeout_seconds=15)
+    res = run_tests(docker_cfg, proj)
+    assert res.passed is True
+    assert (proj / ".agent" / "status.json").read_text(encoding="utf-8") == status_before
+    assert (proj / ".git" / "HEAD").read_text(encoding="utf-8") == head_before
+    assert not (proj / ".git" / "pwned.txt").exists()
+
+
+def test_real_docker_pids_limit_stops_fork_bomb_cleanly(
+    docker_project_on_d: tuple[Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proj, image_name = docker_project_on_d
+    (proj / "tests").mkdir(parents=True, exist_ok=True)
+    # Spawn processes until --pids-limit 256 rejects further creation with BlockingIOError/OSError
+    (proj / "tests" / "test_calc.py").write_text(
+        "import subprocess\n\n"
+        "def test_fork_bomb() -> None:\n"
+        "    children = []\n"
+        "    try:\n"
+        "        for _ in range(320):\n"
+        "            children.append(subprocess.Popen(['sleep', '10']))\n"
+        "    finally:\n"
+        "        for c in children:\n"
+        "            try:\n"
+        "                c.kill()\n"
+        "            except OSError:\n"
+        "                pass\n",
+        encoding="utf-8",
+    )
+
+    fixed_name = f"localcode-pids-{proj.name[-6:]}"
+    monkeypatch.setattr("localcode.test_runner.make_container_name", lambda prefix="localcode": fixed_name)
+
+    docker_cfg = LocalCodeConfig(sandbox="docker", docker_image=image_name, timeout_seconds=15)
+    res = run_tests(docker_cfg, proj)
+    assert res.passed is False
+    assert res.duration < 14.0
+    assert container_exists(fixed_name) is False
+
+
+def test_init_prompts_for_docker_and_run_warns_on_non_throwaway_with_sandbox_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yaml
+
+    proj = tmp_path / "real_app_project"
+    proj.mkdir()
+    subprocess.run(["git", "init"], cwd=str(proj), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(proj), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=str(proj), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://example.com/user/real_app.git"],
+        cwd=str(proj),
+        check=True,
+        capture_output=True,
+    )
+    (proj / "README.md").write_text("# Real App\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(proj), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "initial"], cwd=str(proj), check=True, capture_output=True)
+
+    monkeypatch.chdir(proj)
+    runner = CliRunner()
+
+    # Answering y enables sandbox: docker
+    init_yes = runner.invoke(app, ["init", "--skip-check"], input="y\n")
+    assert init_yes.exit_code == 0
+    cfg_yes = yaml.safe_load((proj / ".agent" / "config.yaml").read_text(encoding="utf-8"))
+    assert cfg_yes["sandbox"] == "docker"
+
+    # Answering n with --force resets to sandbox: none
+    init_no = runner.invoke(app, ["init", "--force", "--skip-check"], input="n\n")
+    assert init_no.exit_code == 0
+    cfg_no = yaml.safe_load((proj / ".agent" / "config.yaml").read_text(encoding="utf-8"))
+    assert cfg_no["sandbox"] == "none"
+
+    # Running localcode run on a non-throwaway project with sandbox: none warns cleanly
+    from localcode import cli as cli_mod
+    from localcode.sandbox import check_non_throwaway_project
+
+    monkeypatch.setattr(cli_mod, "check_non_throwaway_project", lambda _p: (True, "project has configured git remote(s)"))
+    run_res = runner.invoke(app, ["run"])
+    # Fails due to no module specs yet, but emits the sandbox: none warning beforehand
+    assert "WARNING" in run_res.stdout
+    assert "sandbox: none" in run_res.stdout
+    assert callable(check_non_throwaway_project)
