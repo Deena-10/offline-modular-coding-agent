@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import ast
 import difflib
+import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
+from pydantic import ValidationError
 
 from localcode.budget import (
     PRIORITY_FILE_TREE,
@@ -38,8 +40,10 @@ from localcode.llm.prompts import (
     CODER_SYSTEM_PROMPT,
     FIXER_ESCALATE_SYSTEM_PROMPT,
     FIXER_SYSTEM_PROMPT,
+    REVIEWER_SYSTEM_PROMPT,
     TESTER_SYSTEM_PROMPT,
 )
+from localcode.llm.schemas import ReviewResult
 from localcode.patcher import (
     PatchError,
     PatchNoOpError,
@@ -615,6 +619,13 @@ def test_runner_node(state: AgentState, config: RunnableConfig) -> dict[str, Any
     _write_log(log_dir, step, "test_run", log_body)
 
     if result.passed:
+        if app_config.reviewer_enabled and not state.get("review_done", False):
+            return {
+                "test_result": result.model_dump(),
+                "step_counter": step,
+                "status": "review",
+                "last_failure_reason": "",
+            }
         return {
             "test_result": result.model_dump(),
             "step_counter": step,
@@ -813,6 +824,7 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     if regenerate:
         sys_prompt = FIXER_ESCALATE_SYSTEM_PROMPT
         history_text = "\n".join(f"- {h}" for h in state.get("fix_history", [])) or "- (none)"
+        current_code_block = f"CURRENT CODE ({target_rel}):\n{snippet}\n\n" if test_res.get("category") == "review" else ""
         body_prompt = (
             f"TARGET FILE TO REGENERATE: {target_rel}\n"
             f"{test_edit_note}\n"
@@ -821,6 +833,7 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
             f"ACCEPTANCE CRITERIA:\n{acceptance_text}\n"
             f"EXAMPLES:\n{examples_text}\n\n"
             f"FAILED APPROACHES:\n{history_text}\n\n"
+            f"{current_code_block}"
             f"ERROR:\n{error_cluster_text}\n\n"
             + (f"FAILING TEST FUNCTION:\n{failing_test_body}" if failing_test_body else "")
         )
@@ -1040,6 +1053,148 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         "test_edited": test_edited,
         "step_counter": step,
         "current_file": chosen_rel,
+    }
+
+
+def _invoke_review_json(
+    client: Any,
+    messages: list[dict[str, str]],
+    app_config: LocalCodeConfig,
+    log_path: Path,
+) -> ReviewResult:
+    if hasattr(client, "chat_structured"):
+        return client.chat_structured(
+            messages,
+            ReviewResult,
+            num_ctx=app_config.num_ctx,
+            num_predict=app_config.num_predict_reviewer,
+            max_validation_retries=2,
+            log_path=log_path,
+        )
+
+    schema = ReviewResult.model_json_schema()
+    conv = [dict(m) for m in messages]
+    last_err = ""
+    for attempt in range(3):
+        raw = _call_llm_with_log(
+            client,
+            conv,
+            temperature=app_config.temperature_json,
+            num_ctx=app_config.num_ctx,
+            num_predict=app_config.num_predict_reviewer,
+            log_path=log_path.with_name(f"{log_path.stem}_try{attempt + 1}{log_path.suffix}"),
+        )
+        try:
+            return ReviewResult.model_validate_json(raw)
+        except (ValidationError, json.JSONDecodeError) as exc:
+            last_err = str(exc)
+            if attempt >= 2:
+                break
+            conv.append({"role": "assistant", "content": raw})
+            conv.append(
+                {
+                    "role": "user",
+                    "content": f"Validation error: {last_err}. Return ONLY valid JSON matching the schema.",
+                }
+            )
+    raise OllamaError(f"Reviewer JSON failed validation after retries: {last_err}")
+
+
+def reviewer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+    """Optional post-test acceptance-criteria reviewer (max 1 review + at most 1 fix pass)."""
+    client, app_config, workspace, _ = _get_runtime(config)
+    root = workspace.project_root
+    spec = ModuleSpec.model_validate(state["module_spec"])
+    log_dir = Path(state["log_dir"])
+    step = state["step_counter"] + 1
+
+    code_chunks: list[str] = []
+    prod_paths = [pf.path for pf in spec.production_files]
+    for rel_path in prod_paths:
+        resolved = workspace.resolve(rel_path)
+        if resolved.is_file():
+            code_chunks.append(f"### {rel_path}\n{resolved.read_text(encoding='utf-8')}")
+
+    sections = [
+        ContextSection(priority=PRIORITY_SYSTEM, name="system", content=REVIEWER_SYSTEM_PROMPT, trimmable=False),
+        ContextSection(
+            priority=PRIORITY_MODULE_SPEC,
+            name="acceptance",
+            content=(
+                f"MODULE: {spec.module_id}\n"
+                f"GOAL: {spec.goal}\n"
+                "ACCEPTANCE CRITERIA:\n" + "\n".join(f"- {c}" for c in spec.acceptance_criteria) + "\n"
+                "EXAMPLES:\n" + "\n".join(f"- {ex}" for ex in spec.examples)
+            ),
+        ),
+        ContextSection(
+            priority=PRIORITY_TARGET_FILES,
+            name="code",
+            content="PRODUCTION CODE:\n" + "\n\n".join(code_chunks),
+        ),
+    ]
+    packed = pack_context(sections, max_tokens=prompt_budget_for_ctx(app_config.num_ctx))
+    user_prompt = "\n\n".join(sec.content for sec in packed.sections if sec.priority > PRIORITY_SYSTEM)
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": REVIEWER_SYSTEM_PROMPT},
+        {"role": "user", "content": user_prompt},
+    ]
+
+    prior_test_res = state.get("test_result") or {}
+    duration = float(prior_test_res.get("duration", 0.0) or 0.0)
+
+    try:
+        review = _invoke_review_json(client, messages, app_config, log_dir / f"{step:02d}_reviewer.txt")
+    except OllamaError:
+        return {
+            "review_done": True,
+            "step_counter": step,
+            "status": "passing",
+            "report": (
+                f"Module {state['module_id']} passed in {duration:.2f}s "
+                f"(retries: {state['retry_count']}; reviewer skipped on error)."
+            ),
+        }
+
+    _write_log(
+        log_dir,
+        step,
+        "reviewer_result",
+        review.model_dump_json(indent=2) + "\n",
+    )
+
+    if review.approved:
+        return {
+            "review_done": True,
+            "step_counter": step,
+            "status": "passing",
+            "report": (
+                f"Module {state['module_id']} passed in {duration:.2f}s "
+                f"(retries: {state['retry_count']}; reviewer approved)."
+            ),
+        }
+
+    missing_summary = "; ".join(review.missing_requirements) or "acceptance criteria check failed"
+    patch_note = review.patch_instructions.strip() or missing_summary
+    review_msg = f"Reviewer missing requirements: {missing_summary}. Patch: {patch_note}"
+    review_err = ErrorItem(file=prod_paths[0], line=1, message=review_msg)
+    review_hash = f"review_{compute_error_hash('review', [review_err])}"
+    review_tr = TestResult(
+        passed=False,
+        category="review",
+        errors=[review_err],
+        raw_tail=review_msg,
+        duration=duration,
+        error_hash=review_hash,
+    ).model_dump()
+
+    return {
+        "review_done": True,
+        "step_counter": step,
+        "status": "running",
+        "test_result": review_tr,
+        "error_history": [*state.get("error_history", []), review_hash],
+        "last_failure_reason": "bad_code",
     }
 
 

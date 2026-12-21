@@ -19,6 +19,7 @@ from localcode.config import LocalCodeConfig, load_config
 from localcode.git_ops import GitError
 from localcode.graph.workflow import run_module
 from localcode.llm.client import OllamaClient, OllamaError, RunningModelInfo
+from localcode.planner import PlanValidationError, plan_feature, write_approved_plan
 from localcode.runner import check_dependencies_passing, reset_module, run_all_modules
 from localcode.sandbox import (
     SandboxError,
@@ -406,6 +407,71 @@ def check(
     console.print(table)
     if not all_ok:
         raise typer.Exit(code=1)
+
+
+@app.command()
+def plan(
+    feature: str = typer.Argument(..., help="Feature request to split into draft module specs."),
+    yes_dirty: bool = typer.Option(
+        False,
+        "--yes-dirty",
+        help="Proceed even if the target project's git working tree has uncommitted changes.",
+    ),
+) -> None:
+    """Plan a feature into validated module specs and write them only after approval."""
+    project_root = Path.cwd().resolve()
+    config = load_config(project_root)
+
+    def _confirm_dirty(reason: str) -> bool:
+        if yes_dirty:
+            return True
+        return typer.confirm(f"{reason} Proceed anyway?", default=False)
+
+    with OllamaClient(config) as client:
+        try:
+            feature_plan = plan_feature(
+                project_root,
+                feature,
+                client=client,
+                app_config=config,
+                confirm_dirty=_confirm_dirty,
+            )
+        except (GitError, PlanValidationError, ValueError) as exc:
+            console.print(f"[red]Plan failed:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+    table = Table(title="Proposed Feature Plan (draft — not yet written)")
+    table.add_column("Module ID", style="bold")
+    table.add_column("Title")
+    table.add_column("Files")
+    table.add_column("Allowed Imports")
+    table.add_column("Depends On")
+    table.add_column("Examples", justify="right")
+
+    for mod in feature_plan.modules:
+        files_str = "\n".join(f"{f.action}: {f.path}" for f in mod.files)
+        imp_str = ", ".join(mod.allowed_imports) if mod.allowed_imports else "(stdlib)"
+        dep_str = ", ".join(mod.depends_on) if mod.depends_on else "-"
+        table.add_row(mod.id, mod.name, files_str, imp_str, dep_str, str(len(mod.examples)))
+
+    console.print(table)
+    for mod in feature_plan.modules:
+        console.print(f"\n[bold]{mod.id}[/bold]: {mod.goal}")
+        console.print("  Acceptance criteria: " + "; ".join(mod.acceptance_criteria))
+        console.print("  Examples: " + " | ".join(mod.examples))
+
+    approved = typer.confirm(
+        "Approve and write these draft module specs to .agent/modules/?",
+        default=False,
+    )
+    if not approved:
+        console.print("Plan rejected; no files written to .agent/modules/.")
+        raise typer.Exit(code=1)
+
+    written = write_approved_plan(project_root, feature_plan)
+    for path in written:
+        console.print(f"  [green]wrote[/green] {path.relative_to(project_root)}")
+    console.print("Run `localcode run` to execute the approved specs.")
 
 
 @app.command()

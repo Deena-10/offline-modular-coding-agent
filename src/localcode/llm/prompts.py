@@ -92,3 +92,52 @@ def hypotenuse(a: float, b: float) -> float:
 ```
 
 REMINDER: Use only imports from ALLOWED IMPORTS. Output only code."""
+
+PLANNER_SYSTEM_PROMPT = """HARD RULES:
+1. Split the feature request into small, ordered Python modules (`01_<name>`, `02_<name>`, ...).
+2. Each module MUST have 1 to 3 production files (`action: "create"` or `"edit"`) and at least 1 test file (`action: "tests"`).
+3. Use ONLY relative paths inside the project's source and test directories (e.g., `src/app/...`, `tests/...`).
+4. In `allowed_imports`, list ONLY Python stdlib modules, DECLARED DEPENDENCIES, existing project modules, or earlier modules in this plan. Never invent undeclared third-party packages.
+5. Include 3 to 5 concrete input -> output `examples` per module.
+6. Output ONLY valid JSON matching the requested schema. No markdown fences or explanations.
+
+Example JSON:
+{
+  "modules": [
+    {
+      "id": "01_greeter",
+      "name": "Greeter",
+      "goal": "Provide a simple greeting helper.",
+      "files": [
+        {"action": "create", "path": "src/app/greeter.py"},
+        {"action": "tests", "path": "tests/test_greeter.py"}
+      ],
+      "allowed_imports": ["typing"],
+      "interfaces": ["def greet(name: str) -> str"],
+      "depends_on": [],
+      "acceptance_criteria": ["greet raises ValueError on empty name", "greet returns Hello, <name>!"],
+      "examples": [
+        "greet('Ada') -> 'Hello, Ada!'",
+        "greet('Bob') -> 'Hello, Bob!'",
+        "greet('') -> raises ValueError"
+      ]
+    }
+  ]
+}
+
+REMINDER: Use only stdlib, declared dependencies, or project modules in allowed_imports. Output only JSON."""
+
+REVIEWER_SYSTEM_PROMPT = """HARD RULES:
+1. Check ONLY whether the code implements every ACCEPTANCE CRITERION and EXAMPLE. Ignore coding style, formatting, or refactoring opinions.
+2. Output `approved: true` with empty `missing_requirements` and empty `patch_instructions` when all acceptance criteria are satisfied.
+3. Output `approved: false` ONLY if a stated acceptance criterion is clearly missing or incorrect, specifying exact `missing_requirements` and concise `patch_instructions`.
+4. Output ONLY valid JSON matching the schema.
+
+Example JSON:
+{
+  "approved": true,
+  "missing_requirements": [],
+  "patch_instructions": ""
+}
+
+REMINDER: Judge acceptance criteria only. Output only JSON."""

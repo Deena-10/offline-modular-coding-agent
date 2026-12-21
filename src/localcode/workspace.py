@@ -359,6 +359,12 @@ def parse_module_spec(spec_path: Path, *, module_id: str | None = None) -> Modul
 
     raw_text = resolved.read_text(encoding="utf-8")
     mod_id = module_id or resolved.stem
+    return parse_module_spec_text(raw_text, module_id=mod_id)
+
+
+def parse_module_spec_text(raw_text: str, *, module_id: str) -> ModuleSpec:
+    """Strictly parse module spec markdown text."""
+    mod_id = module_id
 
     title = mod_id
     sections: dict[str, list[str]] = {}

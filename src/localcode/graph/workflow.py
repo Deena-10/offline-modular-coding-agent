@@ -16,6 +16,7 @@ from localcode.graph.nodes import (
     finalizer_node,
     fixer_node,
     load_context_node,
+    reviewer_node,
     test_runner_node,
     tester_node,
 )
@@ -44,7 +45,16 @@ def route_after_tester(state: AgentState) -> str:
 
 
 def route_after_test_runner(state: AgentState) -> str:
-    """Route after pytest execution: pass -> finalizer, retryable fail -> fixer, else finalizer."""
+    """Route after pytest execution: review -> reviewer, pass -> finalizer, fail -> fixer."""
+    if state["status"] == "review":
+        return "reviewer"
+    if state["status"] in {"passing", "needs_user", "failed"}:
+        return "finalizer"
+    return "fixer"
+
+
+def route_after_reviewer(state: AgentState) -> str:
+    """Route after optional Reviewer: approved -> finalizer, changes requested -> fixer."""
     if state["status"] in {"passing", "needs_user", "failed"}:
         return "finalizer"
     return "fixer"
@@ -68,6 +78,7 @@ def build_module_graph() -> Any:
     graph.add_node("coder", coder_node)
     graph.add_node("tester", tester_node)
     graph.add_node("test_runner", test_runner_node)
+    graph.add_node("reviewer", reviewer_node)
     graph.add_node("fixer", fixer_node)
     graph.add_node("finalizer", finalizer_node)
 
@@ -95,6 +106,15 @@ def build_module_graph() -> Any:
     graph.add_conditional_edges(
         "test_runner",
         route_after_test_runner,
+        {
+            "reviewer": "reviewer",
+            "fixer": "fixer",
+            "finalizer": "finalizer",
+        },
+    )
+    graph.add_conditional_edges(
+        "reviewer",
+        route_after_reviewer,
         {
             "fixer": "fixer",
             "finalizer": "finalizer",
