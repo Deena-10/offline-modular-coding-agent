@@ -18,11 +18,18 @@ from localcode.config import LocalCodeConfig, load_config
 from localcode.git_ops import GitError
 from localcode.graph.workflow import run_module
 from localcode.llm.client import OllamaClient, OllamaError, RunningModelInfo
+from localcode.runner import check_dependencies_passing, reset_module, run_all_modules
+from localcode.watcher import watch_modules
 from localcode.workspace import (
+    ModuleSpec,
     ModuleSpecError,
+    discover_module_specs,
     find_module_spec,
     init_project,
+    load_status,
     parse_module_spec,
+    resolve_in_jail,
+    update_module_status,
 )
 
 app = typer.Typer(
@@ -382,7 +389,10 @@ def init(
 
 @app.command()
 def run(
-    module: str = typer.Argument(..., help="Module ID or prefix in .agent/modules/ (e.g. 01_user_model)."),
+    module: str | None = typer.Argument(
+        None,
+        help="Module ID or prefix in .agent/modules/. Omit to run all pending modules in order.",
+    ),
     run_name: str | None = typer.Option(
         None,
         "--run-name",
@@ -394,16 +404,9 @@ def run(
         help="Proceed even if the target project's git working tree has uncommitted changes.",
     ),
 ) -> None:
-    """Run a single module spec end-to-end in the current project."""
+    """Run one module or all pending modules (01_*..NN_*) end-to-end."""
     project_root = Path.cwd().resolve()
     config = load_config(project_root)
-
-    try:
-        spec_path = find_module_spec(project_root, module)
-        spec = parse_module_spec(spec_path)
-    except ModuleSpecError as exc:
-        console.print(f"[red]Spec error:[/red] {exc}")
-        raise typer.Exit(code=1) from exc
 
     def _confirm_dirty(reason: str) -> bool:
         if yes_dirty:
@@ -412,6 +415,63 @@ def run(
 
     def _confirm_write(reason: str) -> bool:
         return typer.confirm(f"{reason}. Allow?", default=False)
+
+    if module is None:
+        with OllamaClient(config) as client:
+            try:
+                multi_res = run_all_modules(
+                    project_root,
+                    client=client,
+                    app_config=config,
+                    run_name=run_name,
+                    confirm_callback=_confirm_write,
+                    confirm_dirty=_confirm_dirty,
+                    event_callback=console.print,
+                )
+            except (GitError, ModuleSpecError) as exc:
+                console.print(f"[red]Run error:[/red] {exc}")
+                raise typer.Exit(code=1) from exc
+
+        summary = Table(title=f"localcode multi-module run ({multi_res.run_name})")
+        summary.add_column("Module", style="bold")
+        summary.add_column("Status")
+        summary.add_column("Retries", justify="right")
+        summary.add_column("Details")
+        for item in multi_res.outcomes:
+            label = "PASSING (skipped)" if item.skipped else item.status.upper()
+            color = (
+                "green"
+                if item.status == "passing"
+                else ("yellow" if item.status in {"needs_user", "blocked"} else "red")
+            )
+            detail = (item.report.splitlines()[0] if item.report else item.commit_sha[:7]) or "-"
+            summary.add_row(item.module_id, f"[{color}]{label}[/{color}]", str(item.retry_count), detail)
+        console.print(summary)
+        if not multi_res.all_passed:
+            raise typer.Exit(code=1)
+        return
+
+    try:
+        spec_path = find_module_spec(project_root, module)
+        spec = parse_module_spec(spec_path)
+    except ModuleSpecError as exc:
+        console.print(f"[red]Spec error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if spec.depends_on:
+        discovered_ids = {s.module_id for _, s in discover_module_specs(project_root)}
+        deps_ok, _, block_reason = check_dependencies_passing(project_root, spec, discovered_ids)
+        if not deps_ok:
+            update_module_status(
+                project_root,
+                spec.module_id,
+                "blocked",
+                last_error=block_reason,
+                retry_count=0,
+                files=[pf.path for pf in spec.production_files],
+            )
+            console.print(f"[red]Module {spec.module_id}: BLOCKED[/red]\n{block_reason}")
+            raise typer.Exit(code=1)
 
     with OllamaClient(config) as client:
         try:
@@ -428,9 +488,9 @@ def run(
             console.print(f"[red]Git error:[/red] {exc}")
             raise typer.Exit(code=1) from exc
 
-    status = final_state["status"]
-    color = "green" if status == "passing" else ("yellow" if status == "needs_user" else "red")
-    console.print(f"[{color}]Module {spec.module_id}: {status.upper()}[/{color}]")
+    st = final_state["status"]
+    color = "green" if st == "passing" else ("yellow" if st == "needs_user" else "red")
+    console.print(f"[{color}]Module {spec.module_id}: {st.upper()}[/{color}]")
     if final_state.get("branch_name"):
         console.print(f"Branch: {final_state['branch_name']}")
     if final_state.get("commit_sha"):
@@ -439,5 +499,168 @@ def run(
     if final_state.get("report"):
         console.print(final_state["report"])
 
-    if status != "passing":
+    if st != "passing":
         raise typer.Exit(code=1)
+
+
+def _format_status_badge(status_str: str) -> str:
+    upper = status_str.upper()
+    colors = {
+        "passing": "green",
+        "pending": "cyan",
+        "running": "blue",
+        "needs_user": "yellow",
+        "blocked": "red",
+        "failed": "red",
+    }
+    color = colors.get(status_str, "white")
+    return f"[{color}]{upper}[/{color}]"
+
+
+@app.command()
+def status() -> None:
+    """Show each module's status, retries, and last error summary."""
+    project_root = Path.cwd().resolve()
+    modules_dir = resolve_in_jail(project_root, ".agent/modules")
+    status_data = load_status(project_root).get("modules", {})
+
+    rows: list[tuple[str, str, str, int, str]] = []
+    seen_ids: set[str] = set()
+
+    if modules_dir.is_dir():
+        from localcode.workspace import _module_sort_key
+
+        for path in sorted(modules_dir.glob("*.md"), key=_module_sort_key):
+            mod_id = path.stem
+            deps_label = "-"
+            spec_err = ""
+            try:
+                parsed: ModuleSpec = parse_module_spec(path)
+                mod_id = parsed.module_id
+                deps_label = ", ".join(parsed.depends_on) if parsed.depends_on else "-"
+            except ModuleSpecError as exc:
+                spec_err = str(exc)
+
+            seen_ids.add(mod_id)
+            entry = status_data.get(mod_id, {})
+            if not isinstance(entry, dict):
+                entry = {}
+            mod_status = str(entry.get("status", "pending"))
+            retries = int(entry.get("retry_count", 0))
+            last_err = str(entry.get("last_error", "")).strip() or spec_err
+            err_summary = (last_err.splitlines()[0][:100] if last_err else "-")
+            rows.append((mod_id, deps_label, mod_status, retries, err_summary))
+
+    for mod_id in sorted(status_data):
+        if mod_id in seen_ids:
+            continue
+        entry = status_data.get(mod_id, {})
+        if not isinstance(entry, dict):
+            continue
+        mod_status = str(entry.get("status", "pending"))
+        retries = int(entry.get("retry_count", 0))
+        last_err = str(entry.get("last_error", "")).strip()
+        err_summary = (last_err.splitlines()[0][:100] if last_err else "-")
+        rows.append((mod_id, "-", mod_status, retries, err_summary))
+
+    if not rows:
+        console.print("No modules found in .agent/modules/ or .agent/status.json.")
+        return
+
+    table = Table(title="localcode module status")
+    table.add_column("Module", style="bold")
+    table.add_column("Depends On")
+    table.add_column("Status")
+    table.add_column("Retries", justify="right")
+    table.add_column("Last Error")
+    for mod_id, deps_label, mod_status, retries, err_summary in rows:
+        table.add_row(
+            mod_id,
+            deps_label,
+            _format_status_badge(mod_status),
+            str(retries),
+            err_summary,
+        )
+    console.print(table)
+
+
+@app.command()
+def reset(
+    module: str = typer.Argument(..., help="Module ID or prefix to roll back to last passing commit."),
+) -> None:
+    """Roll back a module to the last passing commit on an agent/ branch and set it to pending."""
+    project_root = Path.cwd().resolve()
+    config = load_config(project_root)
+
+    try:
+        res = reset_module(
+            project_root,
+            module,
+            confirm_callback=lambda msg: typer.confirm(msg, default=False),
+            app_config=config,
+        )
+    except (GitError, ModuleSpecError) as exc:
+        console.print(f"[red]Reset error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if not res.confirmed:
+        console.print("Reset cancelled; working tree and status.json unchanged.")
+        return
+
+    reset_list = ", ".join(res.reset_modules)
+    console.print(
+        f"[green]Reset {res.module_id}[/green] on {res.branch} to {res.restored_commit[:7]} "
+        f"(set pending: {reset_list})."
+    )
+
+
+@app.command()
+def watch(
+    run_name: str | None = typer.Option(
+        None,
+        "--run-name",
+        help="Git run branch suffix (agent/<run-name>) and log folder name.",
+    ),
+    yes_dirty: bool = typer.Option(
+        False,
+        "--yes-dirty",
+        help="Proceed even if the target project's git working tree has uncommitted changes.",
+    ),
+    debounce: float = typer.Option(
+        3.0,
+        "--debounce",
+        help="Seconds a saved module spec must remain unchanged before running.",
+    ),
+    poll_interval: float = typer.Option(
+        0.5,
+        "--poll-interval",
+        help="Seconds between .agent/modules/ directory polls.",
+    ),
+) -> None:
+    """Watch .agent/modules/ and run new or changed module specs after debounce."""
+    project_root = Path.cwd().resolve()
+    config = load_config(project_root)
+
+    def _confirm_dirty(reason: str) -> bool:
+        if yes_dirty:
+            return True
+        return typer.confirm(f"{reason} Proceed anyway?", default=False)
+
+    def _confirm_write(reason: str) -> bool:
+        return typer.confirm(f"{reason}. Allow?", default=False)
+
+    with OllamaClient(config) as client:
+        try:
+            watch_modules(
+                project_root,
+                client=client,
+                app_config=config,
+                run_name=run_name,
+                poll_interval=poll_interval,
+                debounce_seconds=debounce,
+                confirm_callback=_confirm_write,
+                confirm_dirty=_confirm_dirty,
+                event_callback=console.print,
+            )
+        except KeyboardInterrupt:
+            console.print("Stopped watching .agent/modules/.")

@@ -10,7 +10,7 @@ from typing import Any
 from langgraph.graph import END, START, StateGraph
 
 from localcode.config import LocalCodeConfig
-from localcode.git_ops import ensure_run_branch, is_git_repo
+from localcode.git_ops import current_branch, ensure_run_branch, is_git_repo
 from localcode.graph.nodes import (
     coder_node,
     finalizer_node,
@@ -123,15 +123,26 @@ def run_module(
     run_name: str | None = None,
     confirm_callback: Callable[[str], bool] | None = None,
     confirm_dirty: Callable[[str], bool] | None = None,
+    ensure_branch: bool = True,
+    branch_name: str | None = None,
 ) -> AgentState:
     """Execute one module end-to-end inside project_root."""
     root = project_root.resolve()
     workspace = Workspace(root, app_config)
     effective_run = run_name or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
 
-    branch_name = ""
-    if is_git_repo(root):
-        branch_name = ensure_run_branch(root, effective_run, confirm_dirty=confirm_dirty)
+    resolved_branch = branch_name or ""
+    if ensure_branch and is_git_repo(root):
+        cur = current_branch(root)
+        target_agent = run_name if (run_name and run_name.startswith("agent/")) else (f"agent/{run_name}" if run_name else None)
+        if cur.startswith("agent/") and (target_agent is None or cur == target_agent):
+            resolved_branch = cur
+            if run_name is None:
+                effective_run = cur[len("agent/") :]
+        else:
+            resolved_branch = ensure_run_branch(root, effective_run, confirm_dirty=confirm_dirty)
+    elif not resolved_branch and is_git_repo(root):
+        resolved_branch = current_branch(root)
 
     initial_state: AgentState = {
         "project_root": str(root),
@@ -157,7 +168,7 @@ def run_module(
         "test_edit_count": 0,
         "test_edited": False,
         "last_failure_reason": "",
-        "branch_name": branch_name,
+        "branch_name": resolved_branch,
         "commit_sha": "",
     }
 

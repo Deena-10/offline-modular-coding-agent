@@ -111,3 +111,15 @@ def test_all_benchmark_specs_parse_cleanly() -> None:
     for spec_path in specs:
         parsed = parse_module_spec(spec_path)
         assert 3 <= len(parsed.examples) <= 5
+
+
+def test_chained_benchmark_specs_parse_cleanly() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    chain_specs = sorted((repo_root / "benchmark" / "specs_chain").glob("*.md"))
+    assert len(chain_specs) == 3
+    parsed = [parse_module_spec(p) for p in chain_specs]
+    assert parsed[0].depends_on == []
+    assert "01_catalog_item" in parsed[1].depends_on
+    assert "02_shopping_cart" in parsed[2].depends_on
+    for item in parsed:
+        assert 3 <= len(item.examples) <= 5

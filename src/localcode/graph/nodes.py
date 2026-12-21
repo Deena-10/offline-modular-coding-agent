@@ -62,7 +62,13 @@ from localcode.symbol_indexer import (
     update_context_map,
 )
 from localcode.test_runner import ErrorItem, TestResult, compute_error_hash, run_tests
-from localcode.workspace import ModuleSpec, Workspace, resolve_in_jail, update_module_status
+from localcode.workspace import (
+    ModuleSpec,
+    Workspace,
+    resolve_dependency_files,
+    resolve_in_jail,
+    update_module_status,
+)
 
 _MAX_FORMAT_RETRIES = 2
 
@@ -199,15 +205,30 @@ def _build_relevant_signatures(
     written_signatures: dict[str, dict[str, Any]],
     *,
     exclude_path: str | None = None,
+    source_dirs: tuple[str, ...] | list[str] = ("src",),
 ) -> str:
     context_map = load_context_map(project_root)
+    dep_files = resolve_dependency_files(project_root, spec)
+    extra_entries = dict(written_signatures)
+    for dep_rel in dep_files:
+        if dep_rel not in context_map and dep_rel not in extra_entries:
+            try:
+                dep_path = resolve_in_jail(project_root, dep_rel)
+            except ValueError:
+                continue
+            if dep_path.is_file() and dep_path.suffix == ".py":
+                extra_entries[dep_rel] = index_python_file(
+                    dep_path, project_root, source_dirs=source_dirs
+                )
+
     ref_text = "\n".join([spec.goal, *spec.interfaces, *spec.acceptance_criteria, *spec.examples])
     selected = select_relevant_signatures(
         context_map,
         allowed_imports=spec.allowed_imports,
         target_files=[pf.path for pf in spec.production_files],
+        dependency_files=dep_files,
         reference_text=ref_text,
-        extra_entries=written_signatures,
+        extra_entries=extra_entries,
     )
     if exclude_path:
         selected = {k: v for k, v in selected.items() if k != exclude_path}
@@ -269,6 +290,15 @@ def load_context_node(state: AgentState, config: RunnableConfig) -> dict[str, An
     spec = ModuleSpec.model_validate(state["module_spec"])
     log_dir = resolve_in_jail(root, f".agent/logs/{state['run_name']}/{spec.module_id}")
     log_dir.mkdir(parents=True, exist_ok=True)
+    update_module_status(
+        root,
+        spec.module_id,
+        "running",
+        last_error="",
+        retry_count=0,
+        branch=state.get("branch_name") or None,
+        files=[pf.path for pf in spec.production_files],
+    )
 
     return {
         "plan": state["module_spec"],
@@ -307,7 +337,9 @@ def coder_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     existing_text = target_resolved.read_text(encoding="utf-8") if target_resolved.is_file() else ""
 
     context_map = load_context_map(root)
-    sig_text = _build_relevant_signatures(root, spec, state.get("written_signatures", {}))
+    sig_text = _build_relevant_signatures(
+        root, spec, state.get("written_signatures", {}), source_dirs=app_config.source_dirs
+    )
 
     sections = [
         ContextSection(priority=PRIORITY_SYSTEM, name="system", content=CODER_SYSTEM_PROMPT, trimmable=False),
@@ -448,7 +480,9 @@ def tester_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     log_dir = Path(state["log_dir"])
     step = state["step_counter"]
 
-    sig_text = _build_relevant_signatures(root, spec, state.get("written_signatures", {}))
+    sig_text = _build_relevant_signatures(
+        root, spec, state.get("written_signatures", {}), source_dirs=app_config.source_dirs
+    )
     if not sig_text:
         sig_text = "\n".join(f"- {i}" for i in spec.interfaces)
 
@@ -633,6 +667,14 @@ def test_runner_node(state: AgentState, config: RunnableConfig) -> dict[str, Any
             ),
         }
 
+    update_module_status(
+        root,
+        state["module_id"],
+        "running",
+        last_error=first_msg[:200],
+        retry_count=state["retry_count"],
+        branch=state.get("branch_name") or None,
+    )
     return {
         "test_result": result.model_dump(),
         "error_history": new_history,
@@ -748,6 +790,7 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         spec,
         state.get("written_signatures", {}),
         exclude_path=target_rel,
+        source_dirs=app_config.source_dirs,
     )
     interfaces_text = "\n".join(f"- {i}" for i in spec.interfaces)
     acceptance_text = "\n".join(f"- {c}" for c in spec.acceptance_criteria)
@@ -979,6 +1022,14 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         f"hash={error_history[-1] if error_history else ''}): {first_err.get('message', '')[:120]}"
     )
     fix_history = [*state.get("fix_history", []), attempt_note]
+    update_module_status(
+        root,
+        spec.module_id,
+        "running",
+        last_error=str(first_err.get("message", ""))[:200],
+        retry_count=retry_num,
+        branch=state.get("branch_name") or None,
+    )
 
     return {
         "retry_count": retry_num,
@@ -1012,7 +1063,21 @@ def finalizer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
 
         commit_sha = ""
         if is_git_repo(root):
-            commit_sha = commit_module(root, spec.module_id)
+            candidate_paths = list(
+                dict.fromkeys(
+                    [
+                        *state.get("files_written", []),
+                        *(pf.path for pf in spec.production_files),
+                        *(tf.path for tf in spec.test_files),
+                    ]
+                )
+            )
+            existing_commit_paths = [p for p in candidate_paths if workspace.resolve(p).exists()]
+            commit_sha = commit_module(
+                root,
+                spec.module_id,
+                paths=existing_commit_paths or None,
+            )
 
         update_module_status(
             root,
@@ -1023,6 +1088,7 @@ def finalizer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
             duration=duration,
             branch=state.get("branch_name") or None,
             commit=commit_sha or None,
+            files=prod_paths,
         )
         return {"commit_sha": commit_sha, "status": "passing"}
 

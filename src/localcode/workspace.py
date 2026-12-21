@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -491,10 +492,15 @@ def update_module_status(
     duration: float | None = None,
     branch: str | None = None,
     commit: str | None = None,
+    files: Sequence[str] | None = None,
+    clear_commit: bool = False,
 ) -> Path:
-    """Update a module's status entry in .agent/status.json."""
+    """Atomically update a module's status entry in .agent/status.json."""
     status_path = resolve_in_jail(project_root, ".agent/status.json")
     data = load_status(project_root)
+    prev = data["modules"].get(module_id)
+    prev_dict = prev if isinstance(prev, dict) else {}
+
     entry: dict[str, Any] = {
         "status": status,
         "retry_count": retry_count,
@@ -505,10 +511,159 @@ def update_module_status(
         entry["duration"] = round(duration, 3)
     if branch is not None:
         entry["branch"] = branch
-    if commit is not None:
+    elif prev_dict.get("branch"):
+        entry["branch"] = prev_dict["branch"]
+
+    if clear_commit:
+        pass
+    elif commit is not None:
         entry["commit"] = commit
+    elif prev_dict.get("commit"):
+        entry["commit"] = prev_dict["commit"]
+
+    if files is not None:
+        entry["files"] = list(dict.fromkeys(str(f).replace("\\", "/") for f in files))
+    elif prev_dict.get("files"):
+        entry["files"] = list(prev_dict["files"])
 
     data["modules"][module_id] = entry
     status_path.parent.mkdir(parents=True, exist_ok=True)
-    status_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp_path = status_path.with_name(f"{status_path.name}.tmp.{os.getpid()}")
+    tmp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, status_path)
     return status_path
+
+
+def _module_sort_key(path: Path) -> tuple[int, int, str]:
+    match = re.match(r"^(\d+)[_-]?(.*)$", path.stem)
+    if match:
+        return (0, int(match.group(1)), path.stem)
+    return (1, 0, path.stem)
+
+
+def normalize_dep_id(raw_dep: str) -> str:
+    """Normalize a dependency module reference (strip trailing .md or whitespace)."""
+    cleaned = raw_dep.strip()
+    if cleaned.endswith(".md"):
+        cleaned = cleaned[:-3]
+    return cleaned
+
+
+def discover_module_specs(project_root: Path) -> list[tuple[Path, ModuleSpec]]:
+    """Discover and parse all .agent/modules/*.md specs in 01_*..NN_* order."""
+    modules_dir = resolve_in_jail(project_root, ".agent/modules")
+    if not modules_dir.is_dir():
+        return []
+    spec_paths = sorted(modules_dir.glob("*.md"), key=_module_sort_key)
+    return [(path, parse_module_spec(path)) for path in spec_paths]
+
+
+def _resolve_dep_id(dep: str, valid_ids: set[str]) -> str:
+    cleaned = normalize_dep_id(dep)
+    if cleaned in valid_ids:
+        return cleaned
+    matches = sorted(mid for mid in valid_ids if mid.startswith(f"{cleaned}_") or mid == cleaned)
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise ModuleSpecError(f"Ambiguous dependency {dep!r}; matches: {', '.join(matches)}")
+    return cleaned
+
+
+def order_module_specs(specs: Sequence[ModuleSpec]) -> list[ModuleSpec]:
+    """Order specs from 01_* to NN_* while ensuring every Depends on runs before dependents."""
+    import heapq
+
+    by_id: dict[str, ModuleSpec] = {s.module_id: s for s in specs}
+    rank: dict[str, int] = {s.module_id: idx for idx, s in enumerate(specs)}
+    valid_ids = set(by_id)
+
+    in_degree: dict[str, int] = {s.module_id: 0 for s in specs}
+    dependents: dict[str, list[str]] = {s.module_id: [] for s in specs}
+
+    for spec in specs:
+        seen_deps: set[str] = set()
+        for raw_dep in spec.depends_on:
+            dep_id = _resolve_dep_id(raw_dep, valid_ids)
+            if dep_id not in by_id:
+                raise ModuleSpecError(
+                    f"Module '{spec.module_id}' depends on missing module '{dep_id}'."
+                )
+            if dep_id == spec.module_id:
+                raise ModuleSpecError(f"Module '{spec.module_id}' cannot depend on itself.")
+            if dep_id not in seen_deps:
+                seen_deps.add(dep_id)
+                in_degree[spec.module_id] += 1
+                dependents[dep_id].append(spec.module_id)
+
+    heap: list[tuple[int, str]] = [
+        (rank[mid], mid) for mid, deg in in_degree.items() if deg == 0
+    ]
+    heapq.heapify(heap)
+
+    ordered: list[ModuleSpec] = []
+    while heap:
+        _, mid = heapq.heappop(heap)
+        ordered.append(by_id[mid])
+        for dep_child in dependents[mid]:
+            in_degree[dep_child] -= 1
+            if in_degree[dep_child] == 0:
+                heapq.heappush(heap, (rank[dep_child], dep_child))
+
+    if len(ordered) != len(specs):
+        remaining = [s.module_id for s in specs if in_degree[s.module_id] > 0]
+        raise ModuleSpecError(
+            f"Cyclic Depends on relationship involving: {', '.join(remaining)}"
+        )
+    return ordered
+
+
+def resolve_dependency_files(
+    project_root: Path,
+    spec: ModuleSpec,
+    *,
+    specs_by_id: Mapping[str, ModuleSpec] | None = None,
+    status_data: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Collect production file paths belonging to all modules listed in spec.depends_on."""
+    if not spec.depends_on:
+        return []
+
+    known_specs = dict(specs_by_id) if specs_by_id is not None else {}
+    if not known_specs:
+        modules_dir = resolve_in_jail(project_root, ".agent/modules")
+        if modules_dir.is_dir():
+            for path in sorted(modules_dir.glob("*.md"), key=_module_sort_key):
+                try:
+                    parsed = parse_module_spec(path)
+                except ModuleSpecError:
+                    continue
+                known_specs[parsed.module_id] = parsed
+
+    status_modules = (status_data or load_status(project_root)).get("modules", {})
+    valid_ids = set(known_specs) | set(status_modules)
+
+    collected: list[str] = []
+    seen: set[str] = set()
+    for raw_dep in spec.depends_on:
+        try:
+            dep_id = _resolve_dep_id(raw_dep, valid_ids)
+        except ModuleSpecError:
+            dep_id = normalize_dep_id(raw_dep)
+
+        if dep_id in known_specs:
+            for pf in known_specs[dep_id].production_files:
+                norm = pf.path.replace("\\", "/")
+                if norm not in seen:
+                    seen.add(norm)
+                    collected.append(norm)
+
+        st_entry = status_modules.get(dep_id)
+        if isinstance(st_entry, dict):
+            for fpath in st_entry.get("files", []):
+                norm = str(fpath).replace("\\", "/")
+                if norm not in seen:
+                    seen.add(norm)
+                    collected.append(norm)
+
+    return collected

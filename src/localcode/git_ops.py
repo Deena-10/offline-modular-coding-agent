@@ -52,6 +52,30 @@ def is_dirty(project_root: Path) -> bool:
     return bool(res.stdout.strip())
 
 
+def list_dirty_paths(project_root: Path) -> list[str]:
+    """Return modified/untracked non-ignored status lines from git status --porcelain."""
+    res = _run_git(project_root, ["status", "--porcelain"])
+    return [line.rstrip() for line in res.stdout.splitlines() if line.strip()]
+
+
+def commit_exists(project_root: Path, rev: str) -> bool:
+    """Return True if rev resolves to a commit object in this repository."""
+    res = _run_git(project_root, ["rev-parse", "--verify", f"{rev}^{{commit}}"], check=False)
+    return res.returncode == 0
+
+
+def resolve_commit(project_root: Path, rev: str) -> str:
+    """Resolve a git revision (e.g. HEAD~1 or SHA) to its full commit SHA."""
+    res = _run_git(project_root, ["rev-parse", "--verify", f"{rev}^{{commit}}"])
+    return res.stdout.strip()
+
+
+def is_ancestor(project_root: Path, ancestor: str, descendant: str = "HEAD") -> bool:
+    """Return True if ancestor commit is an ancestor of descendant."""
+    res = _run_git(project_root, ["merge-base", "--is-ancestor", ancestor, descendant], check=False)
+    return res.returncode == 0
+
+
 def current_branch(project_root: Path) -> str:
     """Return the current branch name."""
     res = _run_git(project_root, ["rev-parse", "--abbrev-ref", "HEAD"])

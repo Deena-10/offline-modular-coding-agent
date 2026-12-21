@@ -289,10 +289,11 @@ def select_relevant_signatures(
     *,
     allowed_imports: Sequence[str] = (),
     target_files: Sequence[str] = (),
+    dependency_files: Sequence[str] = (),
     reference_text: str = "",
     extra_entries: Mapping[str, dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Select context_map entries touched, imported, or referenced by a module, ordered by relevance."""
+    """Select context_map entries for dependencies, targets, or imports, ordered by relevance."""
     merged: dict[str, dict[str, Any]] = {}
     for k, v in context_map.items():
         if isinstance(v, dict):
@@ -305,6 +306,7 @@ def select_relevant_signatures(
         return {}
 
     target_set = {p.replace("\\", "/") for p in target_files}
+    dep_set = {p.replace("\\", "/") for p in dependency_files}
     import_tokens: set[str] = set()
     for raw in allowed_imports:
         cleaned = raw.split("(")[0].strip()
@@ -315,10 +317,14 @@ def select_relevant_signatures(
                 import_tokens.add(tok.split(".")[0])
 
     extra_keys = set(extra_entries or {})
+    dep_matched: dict[str, dict[str, Any]] = {}
     matched: dict[str, dict[str, Any]] = {}
     others: dict[str, dict[str, Any]] = {}
 
     for rel_key, entry in merged.items():
+        if rel_key in dep_set:
+            dep_matched[rel_key] = entry
+            continue
         mod = str(entry.get("module", ""))
         mod_top = mod.split(".")[0] if mod else ""
         symbol_names = (
@@ -338,9 +344,10 @@ def select_relevant_signatures(
         else:
             others[rel_key] = entry
 
-    # Put directly relevant entries first, followed by remaining entries (budget packer trims lower tail)
-    if matched:
-        return {**matched, **others}
+    # Dependency signatures come first, then direct matches, then remaining entries for tail trimming
+    combined_matched = {**dep_matched, **matched}
+    if combined_matched:
+        return {**combined_matched, **others}
     return merged
 
 
