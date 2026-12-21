@@ -10,12 +10,24 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
+import warnings
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from pydantic import BaseModel, Field
 
 from localcode.config import LocalCodeConfig
+from localcode.sandbox import (
+    CONTAINER_WORKDIR,
+    build_docker_run_args,
+    check_docker_daemon,
+    check_rebuild_needed,
+    docker_image_exists,
+    kill_and_remove_container,
+    make_container_name,
+    resolve_docker_image,
+)
 
 _FILE_LINE_RE = re.compile(r"^\s*((?:[A-Za-z]:)?[^:\r\n]+\.py):(\d+)(?::\s*(.*))?$")
 _TRACEBACK_FILE_RE = re.compile(r'File "([^"]+\.py)", line (\d+)')
@@ -74,12 +86,45 @@ def build_test_command(
     config: LocalCodeConfig,
     project_root: Path,
     *,
-    junit_xml_path: Path | None = None,
+    junit_xml_path: Path | str | None = None,
+    container_name: str | None = None,
 ) -> list[str]:
-    """Build argument list for subprocess execution (never shell=True)."""
+    """Build argument list for host or Docker sandbox execution (never shell=True)."""
+    root = project_root.resolve()
     tokens = _split_command(config.test_command)
     head = Path(tokens[0]).name.lower()
-    python_exe = resolve_project_python(project_root)
+
+    if config.sandbox == "docker":
+        if head in {"pytest", "pytest.exe", "py.test"}:
+            inner = ["pytest", *tokens[1:]]
+            is_pytest = True
+        elif head in {"python", "python.exe", "python3"}:
+            inner = ["python", *tokens[1:]]
+            is_pytest = len(tokens) >= 3 and tokens[1] == "-m" and tokens[2] == "pytest"
+        else:
+            inner = list(tokens)
+            is_pytest = False
+
+        if is_pytest:
+            if not any(a.startswith("--tb=") or a == "--tb" for a in inner):
+                inner.append("--tb=short")
+            if junit_xml_path is not None and not any(a.startswith("--junitxml") for a in inner):
+                if isinstance(junit_xml_path, Path):
+                    rel = junit_xml_path.resolve().relative_to(root).as_posix()
+                    container_xml = f"{CONTAINER_WORKDIR}/{rel}"
+                else:
+                    raw_xml = str(junit_xml_path).replace("\\", "/")
+                    container_xml = (
+                        raw_xml
+                        if raw_xml.startswith(f"{CONTAINER_WORKDIR}/")
+                        else f"{CONTAINER_WORKDIR}/{raw_xml.lstrip('/')}"
+                    )
+                inner.append(f"--junitxml={container_xml}")
+
+        cname = container_name or make_container_name()
+        return build_docker_run_args(config, root, inner, container_name=cname)
+
+    python_exe = resolve_project_python(root)
 
     if head in {"pytest", "pytest.exe", "py.test"}:
         args = [python_exe, "-m", "pytest", *tokens[1:]]
@@ -121,6 +166,11 @@ def _normalize_file_path(raw_file: str, project_root: Path) -> str:
     if not raw_file:
         return ""
     cleaned = raw_file.strip()
+    cleaned_posix = cleaned.replace("\\", "/")
+    if cleaned_posix == CONTAINER_WORKDIR:
+        return ""
+    if cleaned_posix.startswith(f"{CONTAINER_WORKDIR}/"):
+        return cleaned_posix[len(CONTAINER_WORKDIR) + 1 :]
     try:
         candidate = Path(cleaned)
         if candidate.is_absolute():
@@ -128,7 +178,7 @@ def _normalize_file_path(raw_file: str, project_root: Path) -> str:
             return rel.as_posix()
     except (OSError, ValueError):
         pass
-    return cleaned.replace("\\", "/")
+    return cleaned_posix
 
 
 def _extract_location_from_traceback(tb_text: str, project_root: Path) -> tuple[str, int | None]:
@@ -265,6 +315,19 @@ def _classify_failure(
     if "No module named pytest" in output or "No module named 'pytest'" in output:
         return "environment"
 
+    lower_out = output.lower()
+    if any(
+        marker in lower_out
+        for marker in (
+            "cannot connect to the docker daemon",
+            "error during connect",
+            "unable to find image",
+            "docker: error response from daemon",
+            "pull access denied",
+        )
+    ):
+        return "environment"
+
     if "SyntaxError:" in output or "IndentationError:" in output:
         return "syntax"
 
@@ -325,117 +388,202 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
             proc.kill()
 
 
+def _prepare_host_sub_env(root: Path, config: LocalCodeConfig) -> dict[str, str]:
+    python_paths = [str(root)]
+    for src_dir in config.source_dirs:
+        candidate = (root / src_dir).resolve()
+        if candidate.is_dir() and str(candidate) not in python_paths:
+            python_paths.append(str(candidate))
+    sub_env = os.environ.copy()
+    existing_pp = sub_env.get("PYTHONPATH", "")
+    sub_env["PYTHONPATH"] = os.pathsep.join(
+        [*python_paths, existing_pp] if existing_pp else python_paths
+    )
+    return sub_env
+
+
+def _execute_test_subprocess(
+    cmd: list[str],
+    *,
+    root: Path,
+    junit_path: Path,
+    config: LocalCodeConfig,
+    sub_env: dict[str, str] | None = None,
+    container_name: str | None = None,
+    warning_prefix: str = "",
+) -> TestResult:
+    start = time.monotonic()
+    popen_kwargs: dict[str, object] = {
+        "cwd": str(root),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "shell": False,
+    }
+    if sub_env is not None:
+        popen_kwargs["env"] = sub_env
+    if sys.platform != "win32":
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
+    except OSError as exc:
+        duration = round(time.monotonic() - start, 3)
+        raw = cap_output(str(exc), config.output_cap_chars)
+        errs = [ErrorItem(file="", line=None, message=str(exc))]
+        return TestResult(
+            passed=False,
+            category="environment",
+            errors=errs,
+            raw_tail=raw,
+            duration=duration,
+            error_hash=compute_error_hash("environment", errs, raw),
+        )
+
+    timed_out = False
+    try:
+        stdout, stderr = proc.communicate(timeout=config.timeout_seconds)
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        if container_name:
+            kill_and_remove_container(container_name)
+        _kill_process_tree(proc)
+        try:
+            rem_out, rem_err = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            rem_out, rem_err = "", ""
+        partial_out = exc.stdout if isinstance(exc.stdout, str) else (
+            exc.stdout.decode("utf-8", errors="replace") if exc.stdout else ""
+        )
+        partial_err = exc.stderr if isinstance(exc.stderr, str) else (
+            exc.stderr.decode("utf-8", errors="replace") if exc.stderr else ""
+        )
+        stdout = (partial_out or "") + (rem_out or "")
+        stderr = (partial_err or "") + (rem_err or "")
+
+    duration = round(time.monotonic() - start, 3)
+    combined = "\n".join(part for part in (warning_prefix.strip(), stdout.strip(), stderr.strip()) if part)
+    capped = cap_output(combined, config.output_cap_chars)
+
+    if not timed_out and proc.returncode == 0:
+        return TestResult(
+            passed=True,
+            category="passed",
+            errors=[],
+            raw_tail=capped,
+            duration=duration,
+            error_hash="",
+        )
+
+    category = _classify_failure(
+        combined,
+        proc.returncode or 1,
+        root,
+        config,
+        timed_out=timed_out,
+    )
+
+    if timed_out:
+        errors = [
+            ErrorItem(
+                file="",
+                line=None,
+                message=f"Test command timed out after {config.timeout_seconds}s",
+            )
+        ]
+    else:
+        errors = _parse_junit_xml(junit_path, root)
+        if not errors:
+            errors = _parse_stdout_errors(combined, root)
+
+    err_hash = compute_error_hash(category, errors, capped)
+    return TestResult(
+        passed=False,
+        category=category,
+        errors=errors,
+        raw_tail=capped,
+        duration=duration,
+        error_hash=err_hash,
+    )
+
+
 def run_tests(
     config: LocalCodeConfig,
     project_root: Path,
 ) -> TestResult:
-    """Run the configured test command safely with timeout, output cap, and structured parsing."""
+    """Run the configured test command safely on host or in Docker sandbox."""
     root = project_root.resolve()
-    start = time.monotonic()
 
-    with tempfile.TemporaryDirectory(prefix="localcode_junit_") as tmp_dir:
-        junit_path = Path(tmp_dir) / "report.xml"
-        cmd = build_test_command(config, root, junit_xml_path=junit_path)
-
-        python_paths = [str(root)]
-        for src_dir in config.source_dirs:
-            candidate = (root / src_dir).resolve()
-            if candidate.is_dir() and str(candidate) not in python_paths:
-                python_paths.append(str(candidate))
-        sub_env = os.environ.copy()
-        existing_pp = sub_env.get("PYTHONPATH", "")
-        sub_env["PYTHONPATH"] = os.pathsep.join(
-            [*python_paths, existing_pp] if existing_pp else python_paths
-        )
-
-        popen_kwargs: dict[str, object] = {
-            "cwd": str(root),
-            "env": sub_env,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.PIPE,
-            "text": True,
-            "encoding": "utf-8",
-            "errors": "replace",
-            "shell": False,
-        }
-        if sys.platform != "win32":
-            popen_kwargs["start_new_session"] = True
-
-        try:
-            proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
-        except OSError as exc:
-            duration = round(time.monotonic() - start, 3)
-            raw = cap_output(str(exc), config.output_cap_chars)
-            errs = [ErrorItem(file="", line=None, message=str(exc))]
+    if config.sandbox == "docker":
+        start = time.monotonic()
+        ok, daemon_msg = check_docker_daemon()
+        if not ok:
+            errs = [ErrorItem(file="", line=None, message=daemon_msg)]
             return TestResult(
                 passed=False,
                 category="environment",
                 errors=errs,
-                raw_tail=raw,
-                duration=duration,
-                error_hash=compute_error_hash("environment", errs, raw),
+                raw_tail=daemon_msg,
+                duration=round(time.monotonic() - start, 3),
+                error_hash=compute_error_hash("environment", errs, daemon_msg),
             )
 
-        timed_out = False
-        try:
-            stdout, stderr = proc.communicate(timeout=config.timeout_seconds)
-        except subprocess.TimeoutExpired as exc:
-            timed_out = True
-            _kill_process_tree(proc)
-            try:
-                rem_out, rem_err = proc.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                rem_out, rem_err = "", ""
-            partial_out = exc.stdout if isinstance(exc.stdout, str) else (
-                exc.stdout.decode("utf-8", errors="replace") if exc.stdout else ""
-            )
-            partial_err = exc.stderr if isinstance(exc.stderr, str) else (
-                exc.stderr.decode("utf-8", errors="replace") if exc.stderr else ""
-            )
-            stdout = (partial_out or "") + (rem_out or "")
-            stderr = (partial_err or "") + (rem_err or "")
-
-        duration = round(time.monotonic() - start, 3)
-        combined = "\n".join(part for part in (stdout.strip(), stderr.strip()) if part)
-        capped = cap_output(combined, config.output_cap_chars)
-
-        if not timed_out and proc.returncode == 0:
+        image_name = resolve_docker_image(config, root)
+        if not docker_image_exists(image_name):
+            msg = f"Docker sandbox image '{image_name}' not found. Run `localcode sandbox build`."
+            errs = [ErrorItem(file="", line=None, message=msg)]
             return TestResult(
-                passed=True,
-                category="passed",
-                errors=[],
-                raw_tail=capped,
-                duration=duration,
-                error_hash="",
+                passed=False,
+                category="environment",
+                errors=errs,
+                raw_tail=msg,
+                duration=round(time.monotonic() - start, 3),
+                error_hash=compute_error_hash("environment", errs, msg),
             )
 
-        category = _classify_failure(
-            combined,
-            proc.returncode or 1,
-            root,
+        warning_prefix = ""
+        needs_rebuild, rebuild_msg = check_rebuild_needed(root, image_name)
+        if needs_rebuild:
+            warning_prefix = f"WARNING: {rebuild_msg}"
+            warnings.warn(warning_prefix, RuntimeWarning, stacklevel=2)
+
+        tmp_dir = root / ".agent" / "sandbox" / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        host_junit = tmp_dir / f"junit_{uuid.uuid4().hex[:10]}.xml"
+        container_name = make_container_name()
+        cmd = build_test_command(
             config,
-            timed_out=timed_out,
+            root,
+            junit_xml_path=host_junit,
+            container_name=container_name,
         )
+        try:
+            return _execute_test_subprocess(
+                cmd,
+                root=root,
+                junit_path=host_junit,
+                config=config,
+                sub_env=None,
+                container_name=container_name,
+                warning_prefix=warning_prefix,
+            )
+        finally:
+            if host_junit.exists():
+                try:
+                    host_junit.unlink()
+                except OSError:
+                    pass
 
-        if timed_out:
-            errors = [
-                ErrorItem(
-                    file="",
-                    line=None,
-                    message=f"Test command timed out after {config.timeout_seconds}s",
-                )
-            ]
-        else:
-            errors = _parse_junit_xml(junit_path, root)
-            if not errors:
-                errors = _parse_stdout_errors(combined, root)
-
-        err_hash = compute_error_hash(category, errors, capped)
-        return TestResult(
-            passed=False,
-            category=category,
-            errors=errors,
-            raw_tail=capped,
-            duration=duration,
-            error_hash=err_hash,
+    with tempfile.TemporaryDirectory(prefix="localcode_junit_") as tmp_dir:
+        junit_path = Path(tmp_dir) / "report.xml"
+        cmd = build_test_command(config, root, junit_xml_path=junit_path)
+        sub_env = _prepare_host_sub_env(root, config)
+        return _execute_test_subprocess(
+            cmd,
+            root=root,
+            junit_path=junit_path,
+            config=config,
+            sub_env=sub_env,
         )

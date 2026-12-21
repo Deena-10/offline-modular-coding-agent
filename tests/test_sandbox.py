@@ -1,0 +1,281 @@
+"""Tests for Phase 5b Docker sandbox (unit + real Docker integration tests)."""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Generator
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from localcode.cli import app
+from localcode.config import LocalCodeConfig
+from localcode.sandbox import (
+    build_docker_run_args,
+    build_sandbox_image,
+    check_docker_daemon,
+    check_rebuild_needed,
+    container_exists,
+    default_docker_image_name,
+    docker_image_exists,
+)
+from localcode.test_runner import _parse_junit_xml, _parse_stdout_errors, build_test_command, run_tests
+from localcode.workspace import init_project
+
+_DOCKER_OK, _DOCKER_REASON = check_docker_daemon()
+
+
+def test_build_test_command_docker_args_and_path_translation(tmp_path: Path) -> None:
+    cfg = LocalCodeConfig(
+        sandbox="docker",
+        docker_image="localcode-demo",
+        docker_memory="2g",
+        docker_cpus=2,
+        docker_network="none",
+        source_dirs=["src"],
+    )
+    (tmp_path / ".agent" / "sandbox" / "tmp").mkdir(parents=True)
+    host_xml = tmp_path / ".agent" / "sandbox" / "tmp" / "report.xml"
+
+    cmd = build_test_command(
+        cfg,
+        tmp_path,
+        junit_xml_path=host_xml,
+        container_name="localcode-test123",
+    )
+    assert isinstance(cmd, list)
+    assert cmd[:4] == ["docker", "run", "--rm", "--name"]
+    assert "localcode-test123" in cmd
+    assert "--network" in cmd and cmd[cmd.index("--network") + 1] == "none"
+    assert "--memory" in cmd and cmd[cmd.index("--memory") + 1] == "2g"
+    assert "--cpus" in cmd and cmd[cmd.index("--cpus") + 1] == "2"
+    assert "-v" in cmd and cmd[cmd.index("-v") + 1] == f"{tmp_path.resolve()}:/app"
+    assert "-w" in cmd and cmd[cmd.index("-w") + 1] == "/app"
+    assert "-e" in cmd and cmd[cmd.index("-e") + 1] == "PYTHONPATH=/app:/app/src"
+    assert "--junitxml=/app/.agent/sandbox/tmp/report.xml" in cmd
+
+    # Verify Linux container paths translate back cleanly to project-relative paths
+    errs = _parse_stdout_errors(
+        "/app/tests/test_calc.py:7: AssertionError\nE   assert 3 == 4\n",
+        tmp_path,
+    )
+    assert errs
+    assert errs[0].file == "tests/test_calc.py"
+    assert errs[0].line == 7
+
+    xml_path = tmp_path / "sample.xml"
+    xml_path.write_text(
+        '<testsuite><testcase classname="tests.test_calc" name="test_add">'
+        '<failure message="assert 3 == 4">'
+        'File "/app/src/calc.py", line 12, in add\n'
+        "    return a - b\n"
+        "/app/tests/test_calc.py:7: AssertionError\n"
+        "</failure></testcase></testsuite>",
+        encoding="utf-8",
+    )
+    xml_errs = _parse_junit_xml(xml_path, tmp_path)
+    assert len(xml_errs) == 1
+    assert xml_errs[0].file == "tests/test_calc.py"
+    assert xml_errs[0].line == 7
+    assert "assert 3 == 4" in xml_errs[0].message
+
+
+def test_build_docker_run_args_supports_default_image_name(tmp_path: Path) -> None:
+    proj = tmp_path / "My_Cool.Proj"
+    proj.mkdir()
+    cfg = LocalCodeConfig(sandbox="docker")
+    args = build_docker_run_args(cfg, proj, ["pytest", "-q"], container_name="localcode-abc")
+    assert default_docker_image_name(proj) in args
+
+
+def test_localcode_check_reports_docker_checks_when_sandbox_docker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from localcode import cli
+
+    class _FakeOllama:
+        def __init__(self, *_: object, **__: object) -> None:
+            pass
+
+        def __enter__(self) -> _FakeOllama:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+        def check_health(self) -> dict[str, str]:
+            return {"version": "0.40.19"}
+
+        def has_model(self, *_: object) -> bool:
+            return True
+
+        def get_running_models(self) -> list[object]:
+            return []
+
+    init_project(tmp_path, add_gitignore=False)
+    (tmp_path / ".agent" / "config.yaml").write_text(
+        "sandbox: docker\ndocker_image: localcode-missing-img\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "OllamaClient", _FakeOllama)
+    monkeypatch.setenv("OLLAMA_FLASH_ATTENTION", "1")
+    monkeypatch.setenv("OLLAMA_KV_CACHE_TYPE", "q8_0")
+    monkeypatch.setattr(cli, "check_docker_daemon", lambda: (True, "Docker daemon ok"))
+    monkeypatch.setattr(cli, "docker_image_exists", lambda _img: False)
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["check", "--skip-prompt"])
+    assert res.exit_code == 1
+    normalized_out = " ".join(re.sub(r"[│┌┐└┘├┤─┬┴┼]+", " ", res.stdout).split())
+    assert "Docker daemon" in normalized_out
+    assert "localcode sandbox build" in normalized_out
+
+
+@pytest.fixture(scope="module")
+def docker_project_on_d() -> Generator[tuple[Path, str], None, None]:
+    """Create a temporary project on D: (if writable, else system temp) and build its sandbox image."""
+    if not _DOCKER_OK:
+        pytest.skip(f"Docker daemon is not running: {_DOCKER_REASON}")
+
+    d_root = Path("D:/")
+    base_dir = d_root if d_root.exists() else None
+    try:
+        proj = Path(tempfile.mkdtemp(prefix="localcode_p5b_", dir=str(base_dir) if base_dir else None)).resolve()
+    except OSError:
+        proj = Path(tempfile.mkdtemp(prefix="localcode_p5b_")).resolve()
+
+    image_name = default_docker_image_name(proj)
+    try:
+        (proj / "requirements.txt").write_text("# stdlib + pytest in image\n", encoding="utf-8")
+        init_project(proj, add_gitignore=False)
+        cfg = LocalCodeConfig(sandbox="docker", docker_image=image_name, timeout_seconds=10)
+        build_res = build_sandbox_image(proj, cfg)
+        assert build_res.image_name == image_name
+        assert docker_image_exists(image_name)
+        yield proj, image_name
+    finally:
+        subprocess.run(["docker", "rmi", "-f", image_name], capture_output=True, check=False)
+        shutil.rmtree(proj, ignore_errors=True)
+
+
+def test_real_docker_pass_and_fail_match_host(docker_project_on_d: tuple[Path, str]) -> None:
+    proj, image_name = docker_project_on_d
+    # Verify test project resides on D: on Windows when D: exists
+    if Path("D:/").exists():
+        assert proj.drive.upper() == "D:"
+
+    (proj / "src" / "pkg").mkdir(parents=True, exist_ok=True)
+    (proj / "tests").mkdir(parents=True, exist_ok=True)
+    (proj / "src" / "pkg" / "calc.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n",
+        encoding="utf-8",
+    )
+    (proj / "tests" / "test_calc.py").write_text(
+        "from pkg.calc import add\n\n"
+        "def test_ok() -> None:\n"
+        "    assert add(2, 3) == 5\n",
+        encoding="utf-8",
+    )
+
+    host_cfg = LocalCodeConfig(sandbox="none", source_dirs=["src"], timeout_seconds=15)
+    docker_cfg = LocalCodeConfig(
+        sandbox="docker",
+        docker_image=image_name,
+        source_dirs=["src"],
+        timeout_seconds=20,
+    )
+
+    host_pass = run_tests(host_cfg, proj)
+    docker_pass = run_tests(docker_cfg, proj)
+    assert host_pass.passed is True
+    assert docker_pass.passed is True
+    assert docker_pass.category == "passed"
+
+    # Failing case parses identically (relative file path + exact line + error hash)
+    (proj / "tests" / "test_calc.py").write_text(
+        "from pkg.calc import add\n\n"
+        "def test_fail() -> None:\n"
+        "    assert add(2, 3) == 99\n",
+        encoding="utf-8",
+    )
+    host_fail = run_tests(host_cfg, proj)
+    docker_fail = run_tests(docker_cfg, proj)
+    assert host_fail.passed is False and docker_fail.passed is False
+    assert host_fail.category == docker_fail.category == "test_failure"
+    assert host_fail.errors[0].file == docker_fail.errors[0].file == "tests/test_calc.py"
+    assert host_fail.errors[0].line == docker_fail.errors[0].line == 4
+
+    # Modifying requirements.txt triggers rebuild warning check
+    orig_req = (proj / "requirements.txt").read_text(encoding="utf-8")
+    try:
+        (proj / "requirements.txt").write_text(orig_req + "# changed\n", encoding="utf-8")
+        needs_rebuild, msg = check_rebuild_needed(proj, image_name)
+        assert needs_rebuild is True
+        assert "localcode sandbox build" in msg
+    finally:
+        (proj / "requirements.txt").write_text(orig_req, encoding="utf-8")
+
+
+def test_real_docker_blocks_network_and_outside_file_reads(
+    docker_project_on_d: tuple[Path, str],
+) -> None:
+    proj, image_name = docker_project_on_d
+    (proj / "tests").mkdir(parents=True, exist_ok=True)
+    docker_cfg = LocalCodeConfig(sandbox="docker", docker_image=image_name, timeout_seconds=15)
+
+    # 1. Test trying to open an external network connection must fail under --network none
+    (proj / "tests" / "test_calc.py").write_text(
+        "import socket\n\n"
+        "def test_network_blocked() -> None:\n"
+        "    sock = socket.create_connection(('1.1.1.1', 80), timeout=2)\n"
+        "    sock.close()\n",
+        encoding="utf-8",
+    )
+    net_res = run_tests(docker_cfg, proj)
+    assert net_res.passed is False
+    assert net_res.category == "test_failure"
+
+    # 2. Test trying to read a file outside project_root must fail inside mounted /app jail
+    outside_secret = proj.parent / f"localcode_outside_secret_{proj.name}.txt"
+    outside_secret.write_text("TOP_SECRET_VALUE\n", encoding="utf-8")
+    try:
+        (proj / "tests" / "test_calc.py").write_text(
+            "from pathlib import Path\n\n"
+            "def test_outside_read_blocked() -> None:\n"
+            f"    content = Path({str(outside_secret)!r}).read_text(encoding='utf-8')\n"
+            "    assert 'TOP_SECRET_VALUE' in content\n",
+            encoding="utf-8",
+        )
+        fs_res = run_tests(docker_cfg, proj)
+        assert fs_res.passed is False
+        assert fs_res.category == "test_failure"
+    finally:
+        outside_secret.unlink(missing_ok=True)
+
+
+def test_real_docker_timeout_kills_container_and_leaves_none_running(
+    docker_project_on_d: tuple[Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proj, image_name = docker_project_on_d
+    (proj / "tests").mkdir(parents=True, exist_ok=True)
+    (proj / "tests" / "test_calc.py").write_text(
+        "import time\n\n"
+        "def test_hangs() -> None:\n"
+        "    time.sleep(30)\n",
+        encoding="utf-8",
+    )
+
+    fixed_name = f"localcode-hang-{proj.name[-6:]}"
+    monkeypatch.setattr("localcode.test_runner.make_container_name", lambda prefix="localcode": fixed_name)
+
+    docker_cfg = LocalCodeConfig(sandbox="docker", docker_image=image_name, timeout_seconds=3)
+    res = run_tests(docker_cfg, proj)
+    assert res.passed is False
+    assert res.category == "timeout"
+    assert container_exists(fixed_name) is False

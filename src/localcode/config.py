@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse
 
 import yaml
@@ -47,6 +48,11 @@ class LocalCodeConfig(BaseModel):
     max_fix_retries: int = Field(default=3, ge=0)
     reviewer_enabled: bool = False
     exclude: list[str] = Field(default_factory=lambda: list(DEFAULT_EXCLUDE))
+    sandbox: Literal["none", "docker"] = "none"
+    docker_image: str = ""
+    docker_memory: str = "2g"
+    docker_cpus: float = Field(default=2, gt=0)
+    docker_network: str = "none"
 
     @field_validator("ollama_url")
     @classmethod

@@ -19,6 +19,14 @@ from localcode.git_ops import GitError
 from localcode.graph.workflow import run_module
 from localcode.llm.client import OllamaClient, OllamaError, RunningModelInfo
 from localcode.runner import check_dependencies_passing, reset_module, run_all_modules
+from localcode.sandbox import (
+    SandboxError,
+    build_sandbox_image,
+    check_docker_daemon,
+    check_rebuild_needed,
+    docker_image_exists,
+    resolve_docker_image,
+)
 from localcode.watcher import watch_modules
 from localcode.workspace import (
     ModuleSpec,
@@ -37,6 +45,12 @@ app = typer.Typer(
     help="Local, offline modular coding agent powered by Ollama.",
     no_args_is_help=True,
 )
+sandbox_app = typer.Typer(
+    name="sandbox",
+    help="Manage the optional Docker test sandbox.",
+    no_args_is_help=True,
+)
+app.add_typer(sandbox_app, name="sandbox")
 console = Console()
 
 REQUIRED_OLLAMA_ENV: dict[str, str] = {
@@ -212,7 +226,12 @@ def main(
         raise typer.Exit()
 
 
-def _run_hardware_check(config: LocalCodeConfig, *, skip_prompt: bool) -> tuple[Table, bool]:
+def _run_hardware_check(
+    config: LocalCodeConfig,
+    *,
+    skip_prompt: bool,
+    project_root: Path | None = None,
+) -> tuple[Table, bool]:
     """Run hardware/Ollama checks and return (Rich table, all_ok)."""
     table = Table(title="localcode hardware & runtime check")
     table.add_column("Check", style="bold")
@@ -321,7 +340,54 @@ def _run_hardware_check(config: LocalCodeConfig, *, skip_prompt: bool) -> tuple[
                 all_ok = False
                 table.add_row("GPU allocation (/api/ps)", "[red]FAIL[/red]", str(exc))
 
+    if config.sandbox == "docker":
+        root = (project_root or Path.cwd()).resolve()
+        daemon_ok, daemon_detail = check_docker_daemon()
+        table.add_row(
+            "Docker daemon",
+            "[green]PASS[/green]" if daemon_ok else "[red]FAIL[/red]",
+            daemon_detail if daemon_ok else f"{daemon_detail}. Start Docker Desktop and retry.",
+        )
+        if not daemon_ok:
+            all_ok = False
+        else:
+            image_name = resolve_docker_image(config, root)
+            if docker_image_exists(image_name):
+                table.add_row("Docker sandbox image", "[green]PASS[/green]", image_name)
+                needs_rebuild, rebuild_msg = check_rebuild_needed(root, image_name)
+                if needs_rebuild:
+                    table.add_row(
+                        "Sandbox requirements hash",
+                        "[yellow]WARNING[/yellow]",
+                        rebuild_msg,
+                    )
+                else:
+                    table.add_row("Sandbox requirements hash", "[green]PASS[/green]", rebuild_msg)
+            else:
+                all_ok = False
+                table.add_row(
+                    "Docker sandbox image",
+                    "[red]FAIL[/red]",
+                    f"Image '{image_name}' not found. Run `localcode sandbox build`.",
+                )
+
     return table, all_ok
+
+
+@sandbox_app.command("build")
+def sandbox_build() -> None:
+    """Generate .agent/sandbox/Dockerfile and build the project's Docker sandbox image."""
+    project_root = Path.cwd().resolve()
+    config = load_config(project_root)
+    try:
+        result = build_sandbox_image(project_root, config)
+    except SandboxError as exc:
+        console.print(f"[red]Sandbox build failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(f"[green]Built Docker image[/green] {result.image_name}")
+    console.print(f"Dockerfile: {result.dockerfile_path.relative_to(project_root)}")
+    console.print(f"Requirements hash: {result.requirements_hash}")
 
 
 @app.command()

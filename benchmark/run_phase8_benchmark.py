@@ -18,6 +18,7 @@ from rich.table import Table
 from localcode.config import LocalCodeConfig
 from localcode.llm.client import OllamaClient
 from localcode.runner import run_all_modules
+from localcode.sandbox import build_sandbox_image, default_docker_image_name
 from localcode.workspace import init_project
 
 from run_benchmark import NEW_SPECS_DIR, ORIG_SPECS_DIR, _run_suite, _summarize
@@ -55,6 +56,7 @@ def _run_chain_once(
 ) -> dict[str, Any]:
     scratch = Path(tempfile.mkdtemp(prefix="localcode_chain_"))
     t0 = time.monotonic()
+    built_image = ""
     try:
         subprocess.run(["git", "init"], cwd=str(scratch), check=True, capture_output=True)
         subprocess.run(["git", "config", "user.name", "Bench"], cwd=str(scratch), check=True, capture_output=True)
@@ -66,14 +68,23 @@ def _run_chain_once(
         subprocess.run(["git", "add", "."], cwd=str(scratch), check=True, capture_output=True)
         subprocess.run(["git", "commit", "-m", "bench init"], cwd=str(scratch), check=True, capture_output=True)
 
+        run_cfg = config
+        if config.sandbox == "docker":
+            img = default_docker_image_name(scratch)
+            run_cfg = config.model_copy(update={"docker_image": img})
+            build_sandbox_image(scratch, run_cfg)
+            built_image = img
+
         multi = run_all_modules(
             scratch,
             client=client,
-            app_config=config,
+            app_config=run_cfg,
             run_name=run_id,
             event_callback=console.print,
         )
     finally:
+        if built_image:
+            subprocess.run(["docker", "rmi", "-f", built_image], capture_output=True, check=False)
         shutil.rmtree(scratch, ignore_errors=True)
 
     elapsed = round(time.monotonic() - t0, 2)
@@ -101,10 +112,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run Phase 8 chained & regression benchmarks.")
     parser.add_argument("--chain-runs", type=int, default=3, help="Number of times to run the 3-spec chain.")
     parser.add_argument("--skip-regression", action="store_true", help="Skip the 15-spec regression run.")
+    parser.add_argument("--sandbox", choices=["none", "docker"], default="none", help="Test sandbox mode.")
+    parser.add_argument("--results-file", type=Path, default=PHASE8_RESULTS_PATH, help="Markdown output path.")
     args = parser.parse_args()
 
     console = Console()
-    config = LocalCodeConfig(num_ctx=6144, max_fix_retries=3, request_timeout_seconds=120.0)
+    config = LocalCodeConfig(
+        num_ctx=6144,
+        max_fix_retries=3,
+        request_timeout_seconds=120.0,
+        sandbox=args.sandbox,
+    )
     chain_specs = sorted(CHAIN_SPECS_DIR.glob("*.md"))
 
     chain_runs: list[dict[str, Any]] = []
@@ -169,11 +187,15 @@ def main() -> None:
     md.append(f"- Full-chain passes (3/3 modules passed): **{full_chain_passes}/{args.chain_runs}**")
     total_chain_mods = sum(len(cr["rows"]) for cr in chain_runs)
     total_chain_mod_passes = sum(1 for cr in chain_runs for r in cr["rows"] if r["passed"])
+    avg_chain_elapsed = round(sum(cr["elapsed"] for cr in chain_runs) / len(chain_runs), 2) if chain_runs else 0.0
+    avg_mod_elapsed = round(sum(cr["elapsed"] for cr in chain_runs) / total_chain_mods, 2) if total_chain_mods else 0.0
     md.append(f"- Total chain module passes: **{total_chain_mod_passes}/{total_chain_mods}**")
+    md.append(f"- Sandbox mode: `{config.sandbox}` | Avg chain elapsed: **{avg_chain_elapsed}s** | Avg per module: **{avg_mod_elapsed}s**")
     console.print(chain_table)
     console.print(
         f"Full-chain passes: {full_chain_passes}/{args.chain_runs} | "
-        f"Total module passes: {total_chain_mod_passes}/{total_chain_mods}"
+        f"Total module passes: {total_chain_mod_passes}/{total_chain_mods} | "
+        f"Avg chain={avg_chain_elapsed}s, Avg/module={avg_mod_elapsed}s"
     )
 
     if regression_orig or regression_new:
@@ -233,8 +255,8 @@ def main() -> None:
         console.print(f"All 15 regression: {all_s['passed']}/{all_s['total']}")
         console.print(f"Worse vs Phase 5d: {', '.join(worse) if worse else 'none'}")
 
-    PHASE8_RESULTS_PATH.write_text("\n".join(md) + "\n", encoding="utf-8")
-    console.print(f"\nWrote {PHASE8_RESULTS_PATH}")
+    args.results_file.write_text("\n".join(md) + "\n", encoding="utf-8")
+    console.print(f"\nWrote {args.results_file}")
 
 
 if __name__ == "__main__":

@@ -236,6 +236,8 @@ def init_project(
 
     created: list[Path] = []
 
+    from localcode.sandbox import default_docker_image_name
+
     config_path = resolve_in_jail(root, ".agent/config.yaml")
     if force or not config_path.exists():
         cfg_data = {
@@ -252,6 +254,11 @@ def init_project(
             "max_fix_retries": 3,
             "reviewer_enabled": False,
             "exclude": list(DEFAULT_EXCLUDE),
+            "sandbox": "none",
+            "docker_image": default_docker_image_name(root),
+            "docker_memory": "2g",
+            "docker_cpus": 2,
+            "docker_network": "none",
         }
         config_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
         created.append(config_path)
