@@ -11,6 +11,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from localcode.audit_log import append_audit_event
 from localcode.workspace import Workspace, resolve_in_jail
 
 _FENCED_BLOCK_RE = re.compile(r"```(?:[A-Za-z0-9_+-]+)?[ \t]*\r?\n(.*?)```", re.DOTALL)
@@ -360,6 +361,13 @@ def apply_search_replace(
 
     snapshot_path = create_snapshot(workspace.project_root, resolved, tag=snapshot_tag)
     _write_exact_text(resolved, updated_text)
+    append_audit_event(
+        workspace.project_root,
+        "file_write",
+        path=resolved.relative_to(workspace.project_root).as_posix(),
+        mode="patch",
+        blocks=len(blocks),
+    )
     return PatchResult(
         path=resolved,
         snapshot_path=snapshot_path,
@@ -406,6 +414,13 @@ def write_whole_file(
     if resolved.suffix == ".py":
         final_text = ensure_future_imports_first(final_text)
     _write_exact_text(resolved, final_text)
+    append_audit_event(
+        workspace.project_root,
+        "file_write",
+        path=resolved.relative_to(workspace.project_root).as_posix(),
+        mode="write",
+        bytes=len(final_text.encode("utf-8")),
+    )
 
     return PatchResult(
         path=resolved,

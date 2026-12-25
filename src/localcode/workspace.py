@@ -155,6 +155,14 @@ class Workspace:
                 raise WriteConfirmationRequired(f"Confirmation required: {reason}")
         resolved.parent.mkdir(parents=True, exist_ok=True)
         resolved.write_text(content, encoding="utf-8")
+        from localcode.audit_log import append_audit_event
+
+        append_audit_event(
+            self.project_root,
+            "file_write",
+            path=resolved.relative_to(self.project_root).as_posix(),
+            bytes=len(content.encode("utf-8")),
+        )
         return resolved
 
     def delete_file(
@@ -165,11 +173,15 @@ class Workspace:
     ) -> None:
         """Delete a file inside the jail; deleting always requires explicit confirmation."""
         resolved = self.resolve(target)
+        rel = resolved.relative_to(self.project_root).as_posix()
         reason = f"Deleting file {resolved.relative_to(self.project_root)}"
         if confirm_callback is None or not confirm_callback(reason):
             raise WriteConfirmationRequired(f"Confirmation required: {reason}")
         if resolved.exists():
             resolved.unlink()
+            from localcode.audit_log import append_audit_event
+
+            append_audit_event(self.project_root, "file_delete", path=rel)
 
 
 def detect_language_and_deps(project_root: Path) -> tuple[str, list[str]]:
@@ -218,6 +230,7 @@ def init_project(
     *,
     add_gitignore: bool = True,
     force: bool = False,
+    default_sandbox: str = "none",
 ) -> InitResult:
     """Create .agent/ directory structure and template files in project_root."""
     root = project_root.resolve()
@@ -254,7 +267,7 @@ def init_project(
             "max_fix_retries": 3,
             "reviewer_enabled": False,
             "exclude": list(DEFAULT_EXCLUDE),
-            "sandbox": "none",
+            "sandbox": default_sandbox if default_sandbox in {"none", "docker"} else "none",
             "docker_image": default_docker_image_name(root),
             "docker_memory": "2g",
             "docker_cpus": 2,
@@ -505,6 +518,7 @@ def update_module_status(
     duration: float | None = None,
     branch: str | None = None,
     commit: str | None = None,
+    snapshot_commit: str | None = None,
     files: Sequence[str] | None = None,
     clear_commit: bool = False,
 ) -> Path:
@@ -533,6 +547,11 @@ def update_module_status(
         entry["commit"] = commit
     elif prev_dict.get("commit"):
         entry["commit"] = prev_dict["commit"]
+
+    if snapshot_commit is not None:
+        entry["snapshot_commit"] = snapshot_commit
+    elif prev_dict.get("snapshot_commit"):
+        entry["snapshot_commit"] = prev_dict["snapshot_commit"]
 
     if files is not None:
         entry["files"] = list(dict.fromkeys(str(f).replace("\\", "/") for f in files))

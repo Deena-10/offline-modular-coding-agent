@@ -254,6 +254,41 @@
       gap: 3px;
     }
     .browse-box.open { display: flex; }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(8, 12, 18, 0.82);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+      padding: 20px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 100%;
+      max-width: 520px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+    }
+    .desktop-banner {
+      padding: 8px 14px;
+      font-size: 12px;
+      border-bottom: 1px solid var(--border);
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .desktop-banner.open { display: flex; }
+    .desktop-banner.warn { background: var(--yellow-soft); color: #f0c36d; border-color: var(--yellow); }
+    .desktop-banner.err { background: var(--red-soft); color: #ff8e88; border-color: var(--red); }
   </style>
 </head>
 <body>
@@ -267,20 +302,61 @@
     <div class="row">
       <span id="hdr-gpu" class="pill">GPU: -</span>
       <span id="hdr-docker" class="pill">Docker: -</span>
+      <button id="btn-revoke" class="small danger" style="display:none;" onclick="revokeFolderGrant()">Revoke</button>
       <button class="small" onclick="refreshAll()">Refresh</button>
     </div>
   </header>
+
+  <div id="desktop-grant-banner" class="desktop-banner warn">
+    <span><strong>No project folder granted.</strong> Pick a folder to authorize access for this session only.</span>
+    <button class="small primary" onclick="pickDesktopFolder()">Pick Folder...</button>
+  </div>
+  <div id="desktop-sandbox-banner" class="desktop-banner err">
+    <span><strong>WARNING: Docker sandbox is OFF (sandbox: none).</strong> AI-written tests will run directly on Windows. Set <code>sandbox: docker</code> in <code>.agent/config.yaml</code>. Running is disabled in desktop mode until Docker sandbox is enabled.</span>
+  </div>
+  <div id="desktop-ollama-banner" class="desktop-banner err">
+    <span><strong>SECURITY WARNING:</strong> <code>OLLAMA_HOST</code> exposes Ollama outside <code>127.0.0.1</code>! Set <code>OLLAMA_HOST=127.0.0.1:11434</code> and restart Ollama.</span>
+  </div>
+
+  <div id="grant-modal" class="modal-backdrop">
+    <div class="modal">
+      <div style="font-size:15px; font-weight:700;">Confirm Folder Access Grant</div>
+      <div class="muted">You selected:</div>
+      <pre id="grant-modal-path" style="max-height:70px;"></pre>
+      <div class="alert warn">
+        <strong>If you confirm, this session can inside that folder ONLY:</strong>
+        <ul style="margin:6px 0 0 18px; padding:0;">
+          <li>Read and write source, test, and <code>.agent/</code> files</li>
+          <li>Create, switch, and commit on <code>agent/</code> git branches</li>
+          <li>Run generated tests inside Docker (default) or configured runner</li>
+        </ul>
+        <div style="margin-top:6px;">This grant is held in memory only and revoked when you close the app or click <strong>Revoke</strong>.</div>
+      </div>
+      <div id="grant-modal-err" class="alert err" style="display:none;"></div>
+      <div class="row" style="justify-content:flex-end;">
+        <button onclick="closeGrantModal()">Cancel</button>
+        <button class="primary" onclick="confirmGrantFolder()">Confirm &amp; Grant Access</button>
+      </div>
+    </div>
+  </div>
 
   <div class="workspace">
     <aside>
       <div>
         <div class="section-title">
           <span>Project</span>
-          <button class="small" onclick="toggleBrowser()">Browse</button>
+          <button id="btn-browse" class="small" onclick="toggleBrowser()">Browse</button>
         </div>
-        <div class="row">
+        <div id="browser-project-picker" class="row">
           <input id="project-path-input" placeholder="Path to project folder..." />
           <button class="small primary" onclick="selectProject()">Open</button>
+        </div>
+        <div id="desktop-project-picker" class="row" style="display:none; flex-direction:column; align-items:stretch;">
+          <input id="desktop-granted-path" readonly placeholder="No folder granted" />
+          <div class="row" style="margin-top:6px;">
+            <button class="small primary" style="flex:1;" onclick="pickDesktopFolder()">Pick Folder...</button>
+            <button id="btn-sidebar-revoke" class="small danger" style="display:none;" onclick="revokeFolderGrant()">Revoke</button>
+          </div>
         </div>
         <div id="browse-box" class="browse-box" style="margin-top:6px;"></div>
       </div>
@@ -376,6 +452,7 @@
             <button id="btn-run-one" class="primary" onclick="startRun(false)">Run Selected Module</button>
             <button id="btn-run-all" class="primary" onclick="startRun(true)">Run All Pending</button>
             <button id="btn-stop" class="danger" onclick="stopRun()">Stop</button>
+            <button onclick="undoLastRun()">Undo Last Run</button>
             <button onclick="resetSelectedModule()">Reset Selected</button>
             <label class="row muted" style="margin-left:auto;">
               <input type="checkbox" id="run-yes-dirty" style="width:auto;" /> Allow dirty tree
@@ -423,6 +500,10 @@
               </div>
               <pre id="result-log-content"></pre>
             </div>
+            <div class="card">
+              <div class="section-title"><span>Activity (Append-Only Audit Log)</span></div>
+              <pre id="result-activity">(no activity logged yet)</pre>
+            </div>
           </div>
         </div>
       </section>
@@ -436,11 +517,41 @@
       selectedModuleId: null,
       draftModules: [],
       logs: [],
+      pendingGrantPath: null,
       validateTimer: null,
       pollTimer: null,
     };
 
+    function getTauriInvoke() {
+      if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === "function") {
+        return window.__TAURI__.core.invoke;
+      }
+      if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === "function") {
+        return window.__TAURI_INTERNALS__.invoke;
+      }
+      return null;
+    }
+
     async function api(url, opts = {}) {
+      const invokeFn = getTauriInvoke();
+      if (invokeFn) {
+        const res = await invokeFn("backend_request", {
+          method: (opts.method || "GET").toUpperCase(),
+          path: url,
+          body: opts.body || null,
+        });
+        let data = {};
+        try {
+          data = res.body ? JSON.parse(res.body) : {};
+        } catch (_e) {
+          data = {};
+        }
+        if (res.status >= 400) {
+          throw new Error(data.detail || `HTTP ${res.status}`);
+        }
+        return data;
+      }
+
       const res = await fetch(url, {
         headers: { "Content-Type": "application/json" },
         ...opts,
@@ -459,26 +570,139 @@
       document.querySelectorAll(".tab-pane").forEach((p) => {
         p.classList.toggle("active", p.id === `tab-${name}`);
       });
-      if (name === "results") loadResults();
+      if (name === "results" && (!state.project || !state.project.desktop_mode || state.project.granted)) loadResults();
       if (name === "run") pollJob();
     }
 
     async function loadProject() {
       const data = await api("/api/project");
       state.project = data;
-      document.getElementById("project-path-input").value = data.project_root;
-      document.getElementById("hdr-project").textContent = `project: ${data.project_root}`;
+      const isDesktop = Boolean(data.desktop_mode);
+      const isGranted = Boolean(data.granted || !isDesktop);
+
+      document.getElementById("browser-project-picker").style.display = isDesktop ? "none" : "flex";
+      document.getElementById("btn-browse").style.display = isDesktop ? "none" : "inline-block";
+      document.getElementById("desktop-project-picker").style.display = isDesktop ? "flex" : "none";
+      document.getElementById("btn-revoke").style.display = isDesktop && isGranted ? "inline-block" : "none";
+      document.getElementById("btn-sidebar-revoke").style.display = isDesktop && isGranted ? "inline-block" : "none";
+      document.getElementById("desktop-grant-banner").classList.toggle("open", isDesktop && !isGranted);
+
+      const desktopSandboxWarn = isDesktop && isGranted && data.sandbox !== "docker";
+      document.getElementById("desktop-sandbox-banner").classList.toggle("open", desktopSandboxWarn);
+      updateRunButtonsLock();
+
+      if (isDesktop) {
+        document.getElementById("desktop-granted-path").value = isGranted ? (data.project_root || "") : "";
+      } else {
+        document.getElementById("project-path-input").value = data.project_root || "";
+      }
+
+      document.getElementById("hdr-project").textContent = isGranted
+        ? `project: ${data.project_root}`
+        : "project: (no folder granted)";
       document.getElementById("hdr-branch").textContent = `branch: ${data.branch || "-"}`;
       const sbx = document.getElementById("hdr-sandbox");
       sbx.textContent = `sandbox: ${data.sandbox}`;
       sbx.className = "pill " + (data.sandbox === "docker" ? "pass" : "warn");
 
       const warnEl = document.getElementById("run-sandbox-warning");
-      if (data.sandbox === "none" && data.non_throwaway) {
+      if (data.run_blocked_reason) {
         warnEl.style.display = "block";
-        warnEl.textContent = `WARNING: Running with sandbox: none on a non-throwaway project (${data.non_throwaway_reason}). Consider enabling sandbox: docker.`;
+        warnEl.className = "alert err";
+        warnEl.textContent = data.run_blocked_reason;
+      } else if (data.sandbox === "none" && (data.non_throwaway || isDesktop)) {
+        warnEl.style.display = "block";
+        warnEl.className = "alert warn";
+        warnEl.textContent = isDesktop
+          ? "Docker sandbox is mandatory in desktop mode (sandbox: none is blocked)."
+          : `WARNING: Running with sandbox: none on a non-throwaway project (${data.non_throwaway_reason}). Consider enabling sandbox: docker.`;
       } else {
         warnEl.style.display = "none";
+      }
+      updateRunButtonsLock();
+      return data;
+    }
+
+    function updateRunButtonsLock() {
+      const p = state.project;
+      const runOne = document.getElementById("btn-run-one");
+      const runAll = document.getElementById("btn-run-all");
+      if (!runOne || !runAll) return;
+      const blocked = Boolean(
+        p && p.desktop_mode && (!p.granted || p.sandbox !== "docker" || !p.docker_ok)
+      );
+      runOne.disabled = blocked;
+      runAll.disabled = blocked;
+    }
+
+    async function pickDesktopFolder() {
+      const dialogOpen = window.__TAURI__ && window.__TAURI__.dialog && window.__TAURI__.dialog.open;
+      const invokeFn = getTauriInvoke();
+      if (!dialogOpen || !invokeFn) {
+        alert("Native folder picker is only available inside the desktop window.");
+        return;
+      }
+      const picked = await dialogOpen({ directory: true, multiple: false, title: "Select Project Folder" });
+      if (!picked || typeof picked !== "string") return;
+
+      document.getElementById("grant-modal-err").style.display = "none";
+      try {
+        const canonical = await invokeFn("validate_selected_folder", { path: picked });
+        state.pendingGrantPath = canonical;
+        document.getElementById("grant-modal-path").textContent = canonical;
+        document.getElementById("grant-modal").classList.add("open");
+      } catch (err) {
+        alert(String(err));
+      }
+    }
+
+    function closeGrantModal() {
+      state.pendingGrantPath = null;
+      document.getElementById("grant-modal").classList.remove("open");
+    }
+
+    async function confirmGrantFolder() {
+      if (!state.pendingGrantPath) return;
+      const errBox = document.getElementById("grant-modal-err");
+      errBox.style.display = "none";
+      try {
+        await api("/api/grant", {
+          method: "POST",
+          body: JSON.stringify({
+            path: state.pendingGrantPath,
+            confirmed: true,
+            init_if_missing: true,
+          }),
+        });
+        closeGrantModal();
+        state.selectedModuleId = null;
+        await refreshAll();
+      } catch (err) {
+        errBox.style.display = "block";
+        errBox.textContent = err.message;
+      }
+    }
+
+    async function revokeFolderGrant() {
+      try {
+        await api("/api/grant/revoke", { method: "POST" });
+        state.modules = [];
+        state.selectedModuleId = null;
+        state.draftModules = [];
+        document.getElementById("spec-id-input").value = "";
+        document.getElementById("spec-editor-text").value = "";
+        document.getElementById("spec-validation-status").className = "alert warn";
+        document.getElementById("spec-validation-status").textContent = "Folder grant revoked. Pick a folder to continue.";
+        document.getElementById("result-file-list").innerHTML = "";
+        document.getElementById("result-file-content").textContent = "";
+        document.getElementById("result-git-diff").textContent = "";
+        document.getElementById("result-test-output").textContent = "";
+        document.getElementById("result-activity").textContent = "(folder grant revoked)";
+        renderSidebarModules();
+        renderSpecCards();
+        await refreshAll();
+      } catch (err) {
+        alert(err.message);
       }
     }
 
@@ -551,7 +775,28 @@
       gpuPill.className = "pill " + (data.gpu_percent >= 70 ? "pass" : (data.gpu_percent !== null ? "warn" : ""));
       const docPill = document.getElementById("hdr-docker");
       docPill.textContent = `Docker: ${dockerStatus}`;
-      docPill.className = "pill " + (dockerStatus === "PASS" ? "pass" : "warn");
+      docPill.className = "pill " + (dockerStatus === "PASS" ? "pass" : "fail");
+      const ollamaBanner = document.getElementById("desktop-ollama-banner");
+      if (ollamaBanner) ollamaBanner.classList.toggle("open", Boolean(data.ollama_exposed));
+      if (state.project) {
+        state.project.docker_ok = dockerStatus === "PASS";
+        if (state.project.desktop_mode && state.project.granted) {
+          if (state.project.sandbox !== "docker") {
+            state.project.run_blocked_reason = "Docker sandbox is mandatory in desktop mode (set sandbox: docker in .agent/config.yaml).";
+          } else if (!state.project.docker_ok) {
+            state.project.run_blocked_reason = "Docker sandbox is mandatory in desktop mode, but Docker daemon is not running.";
+          } else {
+            state.project.run_blocked_reason = "";
+          }
+          const warnEl = document.getElementById("run-sandbox-warning");
+          if (warnEl && state.project.run_blocked_reason) {
+            warnEl.style.display = "block";
+            warnEl.className = "alert err";
+            warnEl.textContent = state.project.run_blocked_reason;
+          }
+        }
+        updateRunButtonsLock();
+      }
     }
 
     async function loadModules() {
@@ -852,6 +1097,27 @@
       await pollJob();
     }
 
+    async function undoLastRun() {
+      const mod = state.selectedModuleId;
+      if (!mod) return alert("Select a module first.");
+      try {
+        const preview = await api("/api/run/undo", {
+          method: "POST",
+          body: JSON.stringify({ module_id: mod, confirm: false }),
+        });
+        if (!confirm(`Undo last run for '${mod}' on ${preview.branch} back to snapshot ${preview.target_commit.slice(0, 7)}?`)) {
+          return;
+        }
+        await api("/api/run/undo", {
+          method: "POST",
+          body: JSON.stringify({ module_id: mod, confirm: true }),
+        });
+        await refreshAll();
+      } catch (err) {
+        alert(err.message);
+      }
+    }
+
     async function resetSelectedModule() {
       const mod = state.selectedModuleId;
       if (!mod) return alert("Select a module first.");
@@ -928,6 +1194,14 @@
       const sel = document.getElementById("result-log-select");
       sel.innerHTML = state.logs.map((l, idx) => `<option value="${idx}">${escapeHtml(l.module_id)} / ${escapeHtml(l.step_file)}</option>`).join("");
       showSelectedLog();
+
+      const activityEl = document.getElementById("result-activity");
+      if (activityEl) {
+        const evs = data.audit_events || [];
+        activityEl.textContent = evs.length
+          ? evs.slice().reverse().map((e) => JSON.stringify(e)).join("\n")
+          : "(no activity logged yet)";
+      }
     }
 
     function showSelectedLog() {
@@ -945,8 +1219,14 @@
     }
 
     async function refreshAll() {
-      await loadProject();
-      await loadModules();
+      const proj = await loadProject();
+      if (!proj.desktop_mode || proj.granted) {
+        await loadModules();
+      } else {
+        state.modules = [];
+        renderSidebarModules();
+        renderSpecCards();
+      }
       await loadHealth(false);
     }
 

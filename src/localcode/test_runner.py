@@ -17,6 +17,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from localcode.audit_log import append_audit_event
 from localcode.config import LocalCodeConfig
 from localcode.sandbox import (
     CONTAINER_WORKDIR,
@@ -559,6 +560,19 @@ def run_tests(
             junit_xml_path=host_junit,
             container_name=container_name,
         )
+        append_audit_event(
+            root,
+            "docker_start",
+            container=container_name,
+            image=image_name,
+            network=config.docker_network,
+        )
+        append_audit_event(
+            root,
+            "command_run",
+            sandbox="docker",
+            command=" ".join(cmd),
+        )
         try:
             return _execute_test_subprocess(
                 cmd,
@@ -583,6 +597,12 @@ def run_tests(
     junit_path = junit_dir / "report.xml"
     cmd = build_test_command(config, root, junit_xml_path=junit_path)
     sub_env = _prepare_host_sub_env(root, config)
+    append_audit_event(
+        root,
+        "command_run",
+        sandbox="none",
+        command=" ".join(cmd),
+    )
     try:
         return _execute_test_subprocess(
             cmd,

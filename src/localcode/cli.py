@@ -30,6 +30,8 @@ from localcode.sandbox import (
     docker_image_exists,
     resolve_docker_image,
 )
+from localcode.supply_chain import REPO_ROOT as _DEFAULT_REPO_ROOT
+from localcode.supply_chain import audit_supply_chain
 from localcode.watcher import watch_modules
 from localcode.workspace import (
     ModuleSpec,
@@ -93,6 +95,66 @@ def _read_windows_user_env(name: str) -> str | None:
             return str(value)
     except OSError:
         return None
+
+
+def _is_loopback_ollama_host(raw: str) -> bool:
+    """Return True if raw OLLAMA_HOST / URL value is empty or binds only loopback."""
+    val = raw.strip()
+    if not val:
+        return True
+    if "://" in val:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(val)
+        host = (parsed.hostname or "").lower()
+    else:
+        # Forms: 127.0.0.1, 127.0.0.1:11434, localhost:11434, [::1]:11434, 0.0.0.0, :11434
+        if val.startswith("["):
+            host = val.split("]", 1)[0].lstrip("[").lower()
+        elif val.count(":") == 1:
+            host = val.split(":", 1)[0].strip().lower()
+        elif ":" not in val:
+            host = val.lower()
+        else:
+            host = val.lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def check_ollama_host_loopback(
+    config: LocalCodeConfig | None = None,
+    *,
+    environ: dict[str, str] | None = None,
+    user_env_reader: Any | None = None,
+) -> HealthCheckItem:
+    """Verify Ollama is bound to loopback 127.0.0.1 only (never 0.0.0.0 / *)."""
+    env = environ if environ is not None else dict(os.environ)
+    read_user = user_env_reader if user_env_reader is not None else _read_windows_user_env
+
+    proc_host = env.get("OLLAMA_HOST")
+    user_host = read_user("OLLAMA_HOST") if proc_host is None else None
+    effective_host = proc_host if proc_host is not None else user_host
+
+    if effective_host is not None and not _is_loopback_ollama_host(effective_host):
+        return HealthCheckItem(
+            name="OLLAMA_HOST (localhost only)",
+            status="FAIL",
+            detail=(
+                f"OLLAMA_HOST={effective_host!r} exposes Ollama beyond localhost! "
+                "Set OLLAMA_HOST=127.0.0.1:11434 and restart Ollama."
+            ),
+        )
+    if config is not None and not _is_loopback_ollama_host(config.ollama_url):
+        return HealthCheckItem(
+            name="OLLAMA_HOST (localhost only)",
+            status="FAIL",
+            detail=f"ollama_url={config.ollama_url!r} is not loopback 127.0.0.1.",
+        )
+    shown = effective_host if effective_host is not None else "127.0.0.1 (default)"
+    return HealthCheckItem(
+        name="OLLAMA_HOST (localhost only)",
+        status="PASS",
+        detail=f"Loopback only ({shown})",
+    )
 
 
 def inspect_ollama_env(
@@ -269,6 +331,11 @@ def collect_health_report(
                 detail=env_res.detail,
             )
         )
+
+    ollama_host_item = check_ollama_host_loopback(config)
+    if ollama_host_item.status == "FAIL":
+        all_ok = False
+    items.append(ollama_host_item)
 
     factory = client_factory or OllamaClient
     with factory(config) as client:
@@ -893,11 +960,59 @@ def watch(
 
 @app.command()
 def ui(
-    port: int = typer.Option(8765, "--port", help="Local loopback port for the web UI."),
+    port: int = typer.Option(8765, "--port", help="Local loopback port for the web UI (0 = random free port)."),
+    desktop: bool = typer.Option(False, "--desktop", help="Run in desktop-managed token and folder-grant mode."),
 ) -> None:
     """Start the offline local web UI bound strictly to 127.0.0.1."""
     from localcode.ui import start_ui_server
 
-    project_root = Path.cwd().resolve()
-    console.print(f"[green]Starting localcode web UI[/green] at http://127.0.0.1:{port} for {project_root}")
-    start_ui_server(project_root, host="127.0.0.1", port=port)
+    project_root = None if desktop else Path.cwd().resolve()
+    if not desktop:
+        console.print(f"[green]Starting localcode web UI[/green] at http://127.0.0.1:{port} for {project_root}")
+    start_ui_server(project_root, host="127.0.0.1", port=port, desktop_mode=desktop)
+
+
+@app.command()
+def audit(
+    repo_root: Path | None = typer.Option(
+        None,
+        "--repo",
+        help="Path to the localcode repository root (defaults to current repo).",
+    ),
+) -> None:
+    """Audit Python & Rust dependencies against requirements.lock and Cargo.lock offline."""
+    root = (repo_root or Path.cwd()).resolve()
+    if not (root / "pyproject.toml").is_file():
+        root = Path(__file__).resolve().parent.parent.parent
+
+    result = audit_supply_chain(root)
+    table = Table(title=f"localcode supply-chain audit ({root})")
+    table.add_column("Ecosystem")
+    table.add_column("Package")
+    table.add_column("Declared")
+    table.add_column("Locked")
+    table.add_column("Hashes", justify="right")
+    table.add_column("Status")
+
+    color_map = {"OK": "green"}
+    for row in result.rows:
+        color = color_map.get(row.status, "red")
+        table.add_row(
+            row.ecosystem,
+            row.name,
+            row.declared_spec,
+            row.locked_version,
+            str(row.hash_count),
+            f"[{color}]{row.status}[/{color}]",
+        )
+    console.print(table)
+    if result.flags:
+        for flag in result.flags:
+            console.print(f"[red]FLAG:[/red] {flag}")
+        raise typer.Exit(code=1)
+    console.print("[green]All declared Python & Rust dependencies verified against lock files.[/green]")
+
+
+if __name__ == "__main__":
+    app()
+

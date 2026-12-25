@@ -35,3 +35,4 @@ class AgentState(TypedDict):
     last_failure_reason: str
     branch_name: str
     commit_sha: str
+    pre_run_commit: str

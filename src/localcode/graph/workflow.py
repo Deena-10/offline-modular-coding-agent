@@ -21,7 +21,7 @@ from localcode.graph.nodes import (
     tester_node,
 )
 from localcode.graph.state import AgentState
-from localcode.workspace import ModuleSpec, Workspace
+from localcode.workspace import ModuleSpec, Workspace, update_module_status
 
 
 def route_after_coder(state: AgentState) -> str:
@@ -147,22 +147,42 @@ def run_module(
     branch_name: str | None = None,
 ) -> AgentState:
     """Execute one module end-to-end inside project_root."""
+    from localcode.git_ops import create_pre_run_snapshot
+
     root = project_root.resolve()
     workspace = Workspace(root, app_config)
     effective_run = run_name or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
 
     resolved_branch = branch_name or ""
-    if ensure_branch and is_git_repo(root):
-        cur = current_branch(root)
-        target_agent = run_name if (run_name and run_name.startswith("agent/")) else (f"agent/{run_name}" if run_name else None)
-        if cur.startswith("agent/") and (target_agent is None or cur == target_agent):
-            resolved_branch = cur
-            if run_name is None:
-                effective_run = cur[len("agent/") :]
-        else:
-            resolved_branch = ensure_run_branch(root, effective_run, confirm_dirty=confirm_dirty)
-    elif not resolved_branch and is_git_repo(root):
-        resolved_branch = current_branch(root)
+    pre_run_commit = ""
+    if is_git_repo(root):
+        if ensure_branch:
+            cur = current_branch(root)
+            target_agent = run_name if (run_name and run_name.startswith("agent/")) else (f"agent/{run_name}" if run_name else None)
+            if cur.startswith("agent/") and (target_agent is None or cur == target_agent):
+                resolved_branch = cur
+                if run_name is None:
+                    effective_run = cur[len("agent/") :]
+            else:
+                resolved_branch = ensure_run_branch(root, effective_run, confirm_dirty=confirm_dirty)
+        elif not resolved_branch:
+            resolved_branch = current_branch(root)
+
+        if resolved_branch.startswith("agent/"):
+            pre_run_commit = create_pre_run_snapshot(
+                root,
+                spec.module_id,
+                confirm_dirty=confirm_dirty,
+                auto_commit_dirty=not ensure_branch,
+            )
+            update_module_status(
+                root,
+                spec.module_id,
+                "running",
+                branch=resolved_branch,
+                snapshot_commit=pre_run_commit,
+                files=[pf.path for pf in spec.production_files],
+            )
 
     initial_state: AgentState = {
         "project_root": str(root),
@@ -190,6 +210,7 @@ def run_module(
         "last_failure_reason": "",
         "branch_name": resolved_branch,
         "commit_sha": "",
+        "pre_run_commit": pre_run_commit,
     }
 
     compiled = build_module_graph()

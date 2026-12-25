@@ -1,0 +1,1236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>localcode — Offline Coding Agent</title>
+  <style>
+    :root {
+      --bg: #0f131a;
+      --panel: #161b24;
+      --panel-alt: #1d2430;
+      --border: #2a3342;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #4c9aff;
+      --accent-soft: rgba(76, 154, 255, 0.14);
+      --green: #3fb950;
+      --green-soft: rgba(63, 185, 80, 0.14);
+      --yellow: #d29922;
+      --yellow-soft: rgba(210, 153, 34, 0.16);
+      --red: #f85149;
+      --red-soft: rgba(248, 81, 73, 0.15);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    header {
+      height: 46px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 600;
+      font-size: 14px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      color: var(--text);
+    }
+    .pill.pass, .badge.passing { color: var(--green); border-color: var(--green); background: var(--green-soft); }
+    .pill.warn, .badge.needs_user, .badge.running { color: var(--yellow); border-color: var(--yellow); background: var(--yellow-soft); }
+    .pill.fail, .badge.failed, .badge.blocked { color: var(--red); border-color: var(--red); background: var(--red-soft); }
+    .badge.pending { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+    .workspace {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+    }
+    aside {
+      width: 300px;
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 12px;
+      gap: 14px;
+    }
+    .section-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin-bottom: 6px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    input, textarea, select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-family: inherit;
+      font-size: 12px;
+      width: 100%;
+    }
+    textarea.code {
+      font-family: var(--mono);
+      line-height: 1.45;
+      resize: vertical;
+    }
+    button {
+      background: var(--panel-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover:not(:disabled) { border-color: var(--accent); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.primary { background: var(--accent); color: #08111f; border-color: var(--accent); }
+    button.danger { background: var(--red-soft); color: var(--red); border-color: var(--red); }
+    button.small { padding: 3px 8px; font-size: 11px; }
+    .row { display: flex; gap: 6px; align-items: center; }
+    .module-list { display: flex; flex-direction: column; gap: 6px; }
+    .mod-item {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .mod-item.active { border-color: var(--accent); background: var(--accent-soft); }
+    .mod-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .badge {
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+    }
+    main {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+    }
+    .tabs {
+      display: flex;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 0 12px;
+      gap: 4px;
+    }
+    .tab-btn {
+      border: none;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      background: transparent;
+      color: var(--muted);
+      padding: 10px 14px;
+      font-size: 12px;
+    }
+    .tab-btn.active { color: var(--text); border-bottom-color: var(--accent); }
+    .tab-pane {
+      display: none;
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px;
+      gap: 14px;
+      flex-direction: column;
+    }
+    .tab-pane.active { display: flex; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .alert {
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .alert.warn { background: var(--yellow-soft); border-color: var(--yellow); color: #f0c36d; }
+    .alert.err { background: var(--red-soft); border-color: var(--red); color: #ff8e88; }
+    .alert.ok { background: var(--green-soft); border-color: var(--green); color: #7ee787; }
+    .split { display: grid; grid-template-columns: 1.5fr 1fr; gap: 12px; }
+    .results-grid { display: grid; grid-template-columns: 240px 1fr; gap: 12px; }
+    pre {
+      margin: 0;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+      font-family: var(--mono);
+      font-size: 12px;
+      overflow: auto;
+      max-height: 360px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .steps-bar { display: flex; gap: 8px; flex-wrap: wrap; }
+    .step-chip {
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      font-size: 11px;
+    }
+    .step-chip.active { border-color: var(--accent); background: var(--accent-soft); color: var(--text); font-weight: 700; }
+    .card-grid { display: flex; flex-wrap: wrap; gap: 8px; }
+    .mini-card {
+      padding: 6px 10px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .mini-card.active { border-color: var(--accent); }
+    .health-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 6px;
+      padding: 4px 0;
+      border-bottom: 1px solid rgba(255,255,255,0.05);
+      font-size: 11px;
+    }
+    .muted { color: var(--muted); }
+    .browse-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px;
+      max-height: 150px;
+      overflow-y: auto;
+      display: none;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .browse-box.open { display: flex; }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(8, 12, 18, 0.82);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+      padding: 20px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 100%;
+      max-width: 520px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+    }
+    .desktop-banner {
+      padding: 8px 14px;
+      font-size: 12px;
+      border-bottom: 1px solid var(--border);
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .desktop-banner.open { display: flex; }
+    .desktop-banner.warn { background: var(--yellow-soft); color: #f0c36d; border-color: var(--yellow); }
+    .desktop-banner.err { background: var(--red-soft); color: #ff8e88; border-color: var(--red); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>localcode</span>
+      <span id="hdr-project" class="pill">project: ...</span>
+      <span id="hdr-branch" class="pill">branch: -</span>
+      <span id="hdr-sandbox" class="pill">sandbox: -</span>
+    </div>
+    <div class="row">
+      <span id="hdr-gpu" class="pill">GPU: -</span>
+      <span id="hdr-docker" class="pill">Docker: -</span>
+      <button id="btn-revoke" class="small danger" style="display:none;" onclick="revokeFolderGrant()">Revoke</button>
+      <button class="small" onclick="refreshAll()">Refresh</button>
+    </div>
+  </header>
+
+  <div id="desktop-grant-banner" class="desktop-banner warn">
+    <span><strong>No project folder granted.</strong> Pick a folder to authorize access for this session only.</span>
+    <button class="small primary" onclick="pickDesktopFolder()">Pick Folder...</button>
+  </div>
+  <div id="desktop-sandbox-banner" class="desktop-banner err">
+    <span><strong>WARNING: Docker sandbox is OFF (sandbox: none).</strong> AI-written tests will run directly on Windows. Set <code>sandbox: docker</code> in <code>.agent/config.yaml</code>. Running is disabled in desktop mode until Docker sandbox is enabled.</span>
+  </div>
+  <div id="desktop-ollama-banner" class="desktop-banner err">
+    <span><strong>SECURITY WARNING:</strong> <code>OLLAMA_HOST</code> exposes Ollama outside <code>127.0.0.1</code>! Set <code>OLLAMA_HOST=127.0.0.1:11434</code> and restart Ollama.</span>
+  </div>
+
+  <div id="grant-modal" class="modal-backdrop">
+    <div class="modal">
+      <div style="font-size:15px; font-weight:700;">Confirm Folder Access Grant</div>
+      <div class="muted">You selected:</div>
+      <pre id="grant-modal-path" style="max-height:70px;"></pre>
+      <div class="alert warn">
+        <strong>If you confirm, this session can inside that folder ONLY:</strong>
+        <ul style="margin:6px 0 0 18px; padding:0;">
+          <li>Read and write source, test, and <code>.agent/</code> files</li>
+          <li>Create, switch, and commit on <code>agent/</code> git branches</li>
+          <li>Run generated tests inside Docker (default) or configured runner</li>
+        </ul>
+        <div style="margin-top:6px;">This grant is held in memory only and revoked when you close the app or click <strong>Revoke</strong>.</div>
+      </div>
+      <div id="grant-modal-err" class="alert err" style="display:none;"></div>
+      <div class="row" style="justify-content:flex-end;">
+        <button onclick="closeGrantModal()">Cancel</button>
+        <button class="primary" onclick="confirmGrantFolder()">Confirm &amp; Grant Access</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="workspace">
+    <aside>
+      <div>
+        <div class="section-title">
+          <span>Project</span>
+          <button id="btn-browse" class="small" onclick="toggleBrowser()">Browse</button>
+        </div>
+        <div id="browser-project-picker" class="row">
+          <input id="project-path-input" placeholder="Path to project folder..." />
+          <button class="small primary" onclick="selectProject()">Open</button>
+        </div>
+        <div id="desktop-project-picker" class="row" style="display:none; flex-direction:column; align-items:stretch;">
+          <input id="desktop-granted-path" readonly placeholder="No folder granted" />
+          <div class="row" style="margin-top:6px;">
+            <button class="small primary" style="flex:1;" onclick="pickDesktopFolder()">Pick Folder...</button>
+            <button id="btn-sidebar-revoke" class="small danger" style="display:none;" onclick="revokeFolderGrant()">Revoke</button>
+          </div>
+        </div>
+        <div id="browse-box" class="browse-box" style="margin-top:6px;"></div>
+      </div>
+
+      <div>
+        <div class="section-title">
+          <span>Modules</span>
+          <button class="small" onclick="newBlankSpec()">+ New</button>
+        </div>
+        <div id="sidebar-modules" class="module-list"></div>
+      </div>
+
+      <div>
+        <div class="section-title">
+          <span>Health</span>
+          <button class="small" onclick="loadHealth(true)">Live Probe</button>
+        </div>
+        <div id="health-list"></div>
+      </div>
+    </aside>
+
+    <main>
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="spec" onclick="switchTab('spec')">Spec Editor</button>
+        <button class="tab-btn" data-tab="plan" onclick="switchTab('plan')">Chat / Plan (AI Draft)</button>
+        <button class="tab-btn" data-tab="run" onclick="switchTab('run')">Run</button>
+        <button class="tab-btn" data-tab="results" onclick="switchTab('results')">Results</button>
+      </div>
+
+      <!-- PRIMARY TAB: SPEC EDITOR -->
+      <section id="tab-spec" class="tab-pane active">
+        <div class="card">
+          <div class="section-title">
+            <span>Module Cards — Primary Spec Authoring</span>
+            <div class="row">
+              <button class="small" onclick="insertSpecTemplate()">Load Template</button>
+              <button class="small" onclick="newBlankSpec()">+ New Module</button>
+            </div>
+          </div>
+          <div id="spec-cards" class="card-grid"></div>
+        </div>
+
+        <div class="split">
+          <div class="card">
+            <div class="row">
+              <label style="width:90px;" class="muted">Module ID</label>
+              <input id="spec-id-input" placeholder="01_example_module" />
+              <button class="primary" onclick="saveCurrentSpec()">Save Spec</button>
+              <button class="danger" onclick="deleteCurrentSpec()">Delete</button>
+            </div>
+            <textarea id="spec-editor-text" class="code" rows="20" oninput="scheduleValidateSpec()"></textarea>
+          </div>
+          <div class="card">
+            <div class="section-title">
+              <span>Live Spec Validation</span>
+              <button class="small" onclick="validateCurrentSpec()">Check Now</button>
+            </div>
+            <div id="spec-validation-status" class="alert ok">Ready.</div>
+            <div class="muted" style="font-size:11px;">
+              Required sections: <code>## Goal</code>, <code>## Files</code> (1-3 prod + tests),
+              <code>## Allowed imports</code>, <code>## Interfaces</code>, <code>## Depends on</code>,
+              <code>## Acceptance criteria</code>, <code>## Examples</code> (3-5 input/output pairs).
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECONDARY TAB: CHAT / PLAN -->
+      <section id="tab-plan" class="tab-pane">
+        <div class="card">
+          <div class="section-title">
+            <span>Draft with AI, then edit in Spec Editor</span>
+            <label class="row muted" style="font-weight:normal;">
+              <input type="checkbox" id="plan-yes-dirty" style="width:auto;" /> Allow dirty git tree
+            </label>
+          </div>
+          <textarea id="plan-feature-input" rows="3" placeholder="Describe the feature request to split into draft modules..."></textarea>
+          <div class="row">
+            <button id="btn-draft-plan" class="primary" onclick="draftPlan()">Draft Plan</button>
+            <button onclick="validatePlanDraft()">Validate Cards</button>
+            <button class="primary" onclick="approvePlanDraft()">Approve &amp; Save to .agent/modules/</button>
+          </div>
+          <div id="plan-status"></div>
+        </div>
+        <div id="plan-cards" style="display:flex; flex-direction:column; gap:12px;"></div>
+      </section>
+
+      <!-- RUN TAB -->
+      <section id="tab-run" class="tab-pane">
+        <div id="run-sandbox-warning" class="alert warn" style="display:none;"></div>
+        <div class="card">
+          <div class="row" style="flex-wrap:wrap;">
+            <button id="btn-run-one" class="primary" onclick="startRun(false)">Run Selected Module</button>
+            <button id="btn-run-all" class="primary" onclick="startRun(true)">Run All Pending</button>
+            <button id="btn-stop" class="danger" onclick="stopRun()">Stop</button>
+            <button onclick="undoLastRun()">Undo Last Run</button>
+            <button onclick="resetSelectedModule()">Reset Selected</button>
+            <label class="row muted" style="margin-left:auto;">
+              <input type="checkbox" id="run-yes-dirty" style="width:auto;" /> Allow dirty tree
+            </label>
+            <label class="row muted">
+              <input type="checkbox" id="run-confirm-writes" style="width:auto;" /> Auto-confirm writes
+            </label>
+          </div>
+          <div id="job-summary" class="muted">Idle.</div>
+          <div id="steps-bar" class="steps-bar"></div>
+        </div>
+        <div class="card">
+          <div class="section-title"><span>Live Events &amp; Log Steps</span></div>
+          <pre id="job-events">No active job yet.</pre>
+        </div>
+      </section>
+
+      <!-- RESULTS TAB -->
+      <section id="tab-results" class="tab-pane">
+        <div class="results-grid">
+          <div class="card">
+            <div class="section-title">
+              <span>Generated Files</span>
+              <button class="small" onclick="loadResults()">Reload</button>
+            </div>
+            <div id="result-file-list" class="module-list"></div>
+          </div>
+          <div style="display:flex; flex-direction:column; gap:12px; min-width:0;">
+            <div class="card">
+              <div class="section-title"><span>Read-Only File Viewer: <code id="result-file-name">-</code></span></div>
+              <pre id="result-file-content"></pre>
+            </div>
+            <div class="card">
+              <div class="section-title"><span>Git Diff</span></div>
+              <pre id="result-git-diff"></pre>
+            </div>
+            <div class="card">
+              <div class="section-title"><span>Latest Test Output</span></div>
+              <pre id="result-test-output"></pre>
+            </div>
+            <div class="card">
+              <div class="section-title">
+                <span>Logs per Step</span>
+                <select id="result-log-select" style="width:auto;" onchange="showSelectedLog()"></select>
+              </div>
+              <pre id="result-log-content"></pre>
+            </div>
+            <div class="card">
+              <div class="section-title"><span>Activity (Append-Only Audit Log)</span></div>
+              <pre id="result-activity">(no activity logged yet)</pre>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    const state = {
+      project: null,
+      modules: [],
+      selectedModuleId: null,
+      draftModules: [],
+      logs: [],
+      pendingGrantPath: null,
+      validateTimer: null,
+      pollTimer: null,
+    };
+
+    function getTauriInvoke() {
+      if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === "function") {
+        return window.__TAURI__.core.invoke;
+      }
+      if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === "function") {
+        return window.__TAURI_INTERNALS__.invoke;
+      }
+      return null;
+    }
+
+    async function api(url, opts = {}) {
+      const invokeFn = getTauriInvoke();
+      if (invokeFn) {
+        const res = await invokeFn("backend_request", {
+          method: (opts.method || "GET").toUpperCase(),
+          path: url,
+          body: opts.body || null,
+        });
+        let data = {};
+        try {
+          data = res.body ? JSON.parse(res.body) : {};
+        } catch (_e) {
+          data = {};
+        }
+        if (res.status >= 400) {
+          throw new Error(data.detail || `HTTP ${res.status}`);
+        }
+        return data;
+      }
+
+      const res = await fetch(url, {
+        headers: { "Content-Type": "application/json" },
+        ...opts,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || `HTTP ${res.status}`);
+      }
+      return data;
+    }
+
+    function switchTab(name) {
+      document.querySelectorAll(".tab-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.tab === name);
+      });
+      document.querySelectorAll(".tab-pane").forEach((p) => {
+        p.classList.toggle("active", p.id === `tab-${name}`);
+      });
+      if (name === "results" && (!state.project || !state.project.desktop_mode || state.project.granted)) loadResults();
+      if (name === "run") pollJob();
+    }
+
+    async function loadProject() {
+      const data = await api("/api/project");
+      state.project = data;
+      const isDesktop = Boolean(data.desktop_mode);
+      const isGranted = Boolean(data.granted || !isDesktop);
+
+      document.getElementById("browser-project-picker").style.display = isDesktop ? "none" : "flex";
+      document.getElementById("btn-browse").style.display = isDesktop ? "none" : "inline-block";
+      document.getElementById("desktop-project-picker").style.display = isDesktop ? "flex" : "none";
+      document.getElementById("btn-revoke").style.display = isDesktop && isGranted ? "inline-block" : "none";
+      document.getElementById("btn-sidebar-revoke").style.display = isDesktop && isGranted ? "inline-block" : "none";
+      document.getElementById("desktop-grant-banner").classList.toggle("open", isDesktop && !isGranted);
+
+      const desktopSandboxWarn = isDesktop && isGranted && data.sandbox !== "docker";
+      document.getElementById("desktop-sandbox-banner").classList.toggle("open", desktopSandboxWarn);
+      updateRunButtonsLock();
+
+      if (isDesktop) {
+        document.getElementById("desktop-granted-path").value = isGranted ? (data.project_root || "") : "";
+      } else {
+        document.getElementById("project-path-input").value = data.project_root || "";
+      }
+
+      document.getElementById("hdr-project").textContent = isGranted
+        ? `project: ${data.project_root}`
+        : "project: (no folder granted)";
+      document.getElementById("hdr-branch").textContent = `branch: ${data.branch || "-"}`;
+      const sbx = document.getElementById("hdr-sandbox");
+      sbx.textContent = `sandbox: ${data.sandbox}`;
+      sbx.className = "pill " + (data.sandbox === "docker" ? "pass" : "warn");
+
+      const warnEl = document.getElementById("run-sandbox-warning");
+      if (data.run_blocked_reason) {
+        warnEl.style.display = "block";
+        warnEl.className = "alert err";
+        warnEl.textContent = data.run_blocked_reason;
+      } else if (data.sandbox === "none" && (data.non_throwaway || isDesktop)) {
+        warnEl.style.display = "block";
+        warnEl.className = "alert warn";
+        warnEl.textContent = isDesktop
+          ? "Docker sandbox is mandatory in desktop mode (sandbox: none is blocked)."
+          : `WARNING: Running with sandbox: none on a non-throwaway project (${data.non_throwaway_reason}). Consider enabling sandbox: docker.`;
+      } else {
+        warnEl.style.display = "none";
+      }
+      updateRunButtonsLock();
+      return data;
+    }
+
+    function updateRunButtonsLock() {
+      const p = state.project;
+      const runOne = document.getElementById("btn-run-one");
+      const runAll = document.getElementById("btn-run-all");
+      if (!runOne || !runAll) return;
+      const blocked = Boolean(
+        p && p.desktop_mode && (!p.granted || p.sandbox !== "docker" || !p.docker_ok)
+      );
+      runOne.disabled = blocked;
+      runAll.disabled = blocked;
+    }
+
+    async function pickDesktopFolder() {
+      const dialogOpen = window.__TAURI__ && window.__TAURI__.dialog && window.__TAURI__.dialog.open;
+      const invokeFn = getTauriInvoke();
+      if (!dialogOpen || !invokeFn) {
+        alert("Native folder picker is only available inside the desktop window.");
+        return;
+      }
+      const picked = await dialogOpen({ directory: true, multiple: false, title: "Select Project Folder" });
+      if (!picked || typeof picked !== "string") return;
+
+      document.getElementById("grant-modal-err").style.display = "none";
+      try {
+        const canonical = await invokeFn("validate_selected_folder", { path: picked });
+        state.pendingGrantPath = canonical;
+        document.getElementById("grant-modal-path").textContent = canonical;
+        document.getElementById("grant-modal").classList.add("open");
+      } catch (err) {
+        alert(String(err));
+      }
+    }
+
+    function closeGrantModal() {
+      state.pendingGrantPath = null;
+      document.getElementById("grant-modal").classList.remove("open");
+    }
+
+    async function confirmGrantFolder() {
+      if (!state.pendingGrantPath) return;
+      const errBox = document.getElementById("grant-modal-err");
+      errBox.style.display = "none";
+      try {
+        await api("/api/grant", {
+          method: "POST",
+          body: JSON.stringify({
+            path: state.pendingGrantPath,
+            confirmed: true,
+            init_if_missing: true,
+          }),
+        });
+        closeGrantModal();
+        state.selectedModuleId = null;
+        await refreshAll();
+      } catch (err) {
+        errBox.style.display = "block";
+        errBox.textContent = err.message;
+      }
+    }
+
+    async function revokeFolderGrant() {
+      try {
+        await api("/api/grant/revoke", { method: "POST" });
+        state.modules = [];
+        state.selectedModuleId = null;
+        state.draftModules = [];
+        document.getElementById("spec-id-input").value = "";
+        document.getElementById("spec-editor-text").value = "";
+        document.getElementById("spec-validation-status").className = "alert warn";
+        document.getElementById("spec-validation-status").textContent = "Folder grant revoked. Pick a folder to continue.";
+        document.getElementById("result-file-list").innerHTML = "";
+        document.getElementById("result-file-content").textContent = "";
+        document.getElementById("result-git-diff").textContent = "";
+        document.getElementById("result-test-output").textContent = "";
+        document.getElementById("result-activity").textContent = "(folder grant revoked)";
+        renderSidebarModules();
+        renderSpecCards();
+        await refreshAll();
+      } catch (err) {
+        alert(err.message);
+      }
+    }
+
+    async function selectProject(pathOverride) {
+      const path = pathOverride || document.getElementById("project-path-input").value.trim();
+      if (!path) return;
+      try {
+        await api("/api/project", {
+          method: "POST",
+          body: JSON.stringify({ path, init_if_missing: true }),
+        });
+        document.getElementById("browse-box").classList.remove("open");
+        await refreshAll();
+      } catch (err) {
+        alert(err.message);
+      }
+    }
+
+    async function toggleBrowser(dirPath = "") {
+      const box = document.getElementById("browse-box");
+      if (!dirPath && box.classList.contains("open")) {
+        box.classList.remove("open");
+        return;
+      }
+      const data = await api(`/api/project/browse?dir=${encodeURIComponent(dirPath || document.getElementById("project-path-input").value)}`);
+      box.innerHTML = "";
+      if (data.parent) {
+        const up = document.createElement("button");
+        up.className = "small";
+        up.textContent = ".. (Parent)";
+        up.onclick = () => toggleBrowser(data.parent);
+        box.appendChild(up);
+      }
+      data.subdirs.forEach((d) => {
+        const row = document.createElement("div");
+        row.className = "row";
+        const nav = document.createElement("button");
+        nav.className = "small";
+        nav.style.flex = "1";
+        nav.style.textAlign = "left";
+        nav.textContent = d.name;
+        nav.onclick = () => toggleBrowser(d.path);
+        const pick = document.createElement("button");
+        pick.className = "small primary";
+        pick.textContent = "Use";
+        pick.onclick = () => selectProject(d.path);
+        row.appendChild(nav);
+        row.appendChild(pick);
+        box.appendChild(row);
+      });
+      box.classList.add("open");
+    }
+
+    async function loadHealth(probe = false) {
+      const data = await api(`/api/health?probe=${probe}`);
+      const list = document.getElementById("health-list");
+      list.innerHTML = "";
+      let dockerStatus = "UNKNOWN";
+      data.checks.forEach((c) => {
+        const div = document.createElement("div");
+        div.className = "health-row";
+        const cls = c.status === "PASS" ? "pass" : (c.status === "WARNING" ? "warn" : "fail");
+        div.innerHTML = `<span>${escapeHtml(c.name)}</span><span class="pill ${cls}">${c.status}</span>`;
+        div.title = c.detail;
+        list.appendChild(div);
+        if (c.name === "Docker daemon") dockerStatus = c.status;
+      });
+      const gpuPill = document.getElementById("hdr-gpu");
+      gpuPill.textContent = data.gpu_percent !== null ? `GPU: ${data.gpu_percent.toFixed(1)}%` : "GPU: idle";
+      gpuPill.className = "pill " + (data.gpu_percent >= 70 ? "pass" : (data.gpu_percent !== null ? "warn" : ""));
+      const docPill = document.getElementById("hdr-docker");
+      docPill.textContent = `Docker: ${dockerStatus}`;
+      docPill.className = "pill " + (dockerStatus === "PASS" ? "pass" : "fail");
+      const ollamaBanner = document.getElementById("desktop-ollama-banner");
+      if (ollamaBanner) ollamaBanner.classList.toggle("open", Boolean(data.ollama_exposed));
+      if (state.project) {
+        state.project.docker_ok = dockerStatus === "PASS";
+        if (state.project.desktop_mode && state.project.granted) {
+          if (state.project.sandbox !== "docker") {
+            state.project.run_blocked_reason = "Docker sandbox is mandatory in desktop mode (set sandbox: docker in .agent/config.yaml).";
+          } else if (!state.project.docker_ok) {
+            state.project.run_blocked_reason = "Docker sandbox is mandatory in desktop mode, but Docker daemon is not running.";
+          } else {
+            state.project.run_blocked_reason = "";
+          }
+          const warnEl = document.getElementById("run-sandbox-warning");
+          if (warnEl && state.project.run_blocked_reason) {
+            warnEl.style.display = "block";
+            warnEl.className = "alert err";
+            warnEl.textContent = state.project.run_blocked_reason;
+          }
+        }
+        updateRunButtonsLock();
+      }
+    }
+
+    async function loadModules() {
+      const data = await api("/api/modules");
+      state.modules = data.modules || [];
+      renderSidebarModules();
+      renderSpecCards();
+      if (!state.selectedModuleId && state.modules.length > 0) {
+        selectModule(state.modules[0].module_id);
+      } else if (state.selectedModuleId) {
+        const match = state.modules.find((m) => m.module_id === state.selectedModuleId);
+        if (match) {
+          document.getElementById("spec-id-input").value = match.module_id;
+          document.getElementById("spec-editor-text").value = match.markdown;
+          validateCurrentSpec();
+        }
+      }
+    }
+
+    function renderSidebarModules() {
+      const box = document.getElementById("sidebar-modules");
+      box.innerHTML = "";
+      if (!state.modules.length) {
+        box.innerHTML = '<div class="muted">No specs in .agent/modules/ yet.</div>';
+        return;
+      }
+      state.modules.forEach((m) => {
+        const el = document.createElement("div");
+        el.className = "mod-item" + (state.selectedModuleId === m.module_id ? " active" : "");
+        el.onclick = () => selectModule(m.module_id);
+        el.innerHTML = `
+          <div class="mod-top">
+            <strong>${escapeHtml(m.module_id)}</strong>
+            <span class="badge ${m.status}">${m.status}</span>
+          </div>
+          <div class="muted" style="font-size:11px;">retries: ${m.retry_count}${m.depends_on.length ? " | deps: " + escapeHtml(m.depends_on.join(", ")) : ""}</div>
+        `;
+        box.appendChild(el);
+      });
+    }
+
+    function renderSpecCards() {
+      const grid = document.getElementById("spec-cards");
+      grid.innerHTML = "";
+      state.modules.forEach((m) => {
+        const card = document.createElement("div");
+        card.className = "mini-card" + (state.selectedModuleId === m.module_id ? " active" : "");
+        card.onclick = () => selectModule(m.module_id);
+        card.innerHTML = `<strong>${escapeHtml(m.module_id)}</strong> <span class="badge ${m.status}">${m.status}</span>`;
+        grid.appendChild(card);
+      });
+    }
+
+    function selectModule(moduleId) {
+      state.selectedModuleId = moduleId;
+      const m = state.modules.find((x) => x.module_id === moduleId);
+      if (m) {
+        document.getElementById("spec-id-input").value = m.module_id;
+        document.getElementById("spec-editor-text").value = m.markdown;
+        validateCurrentSpec();
+      }
+      renderSidebarModules();
+      renderSpecCards();
+    }
+
+    function insertSpecTemplate() {
+      if (state.project && state.project.spec_template) {
+        document.getElementById("spec-editor-text").value = state.project.spec_template;
+        validateCurrentSpec();
+      }
+    }
+
+    function newBlankSpec() {
+      const nextNum = String(state.modules.length + 1).padStart(2, "0");
+      state.selectedModuleId = `${nextNum}_new_module`;
+      document.getElementById("spec-id-input").value = state.selectedModuleId;
+      insertSpecTemplate();
+      renderSidebarModules();
+      renderSpecCards();
+      switchTab("spec");
+    }
+
+    function scheduleValidateSpec() {
+      clearTimeout(state.validateTimer);
+      state.validateTimer = setTimeout(validateCurrentSpec, 250);
+    }
+
+    async function validateCurrentSpec() {
+      const moduleId = document.getElementById("spec-id-input").value.trim() || "draft";
+      const markdown = document.getElementById("spec-editor-text").value;
+      const box = document.getElementById("spec-validation-status");
+      try {
+        const res = await api("/api/specs/validate", {
+          method: "POST",
+          body: JSON.stringify({ module_id: moduleId, markdown }),
+        });
+        if (res.valid) {
+          box.className = "alert ok";
+          box.textContent = `Valid spec (${res.parsed.files.length} files, ${res.parsed.examples.length} examples).`;
+        } else {
+          box.className = "alert err";
+          box.innerHTML = res.errors.map((e) => `<div>• ${escapeHtml(e)}</div>`).join("");
+        }
+      } catch (err) {
+        box.className = "alert err";
+        box.textContent = err.message;
+      }
+    }
+
+    async function saveCurrentSpec() {
+      const moduleId = document.getElementById("spec-id-input").value.trim();
+      const markdown = document.getElementById("spec-editor-text").value;
+      try {
+        await api("/api/specs", {
+          method: "POST",
+          body: JSON.stringify({ module_id: moduleId, markdown }),
+        });
+        state.selectedModuleId = moduleId;
+        await loadModules();
+      } catch (err) {
+        alert(err.message);
+      }
+    }
+
+    async function deleteCurrentSpec() {
+      const moduleId = document.getElementById("spec-id-input").value.trim();
+      if (!moduleId || !confirm(`Delete spec ${moduleId}.md?`)) return;
+      try {
+        await api(`/api/specs/${encodeURIComponent(moduleId)}`, { method: "DELETE" });
+        state.selectedModuleId = null;
+        await loadModules();
+      } catch (err) {
+        alert(err.message);
+      }
+    }
+
+    async function draftPlan() {
+      const feature = document.getElementById("plan-feature-input").value.trim();
+      if (!feature) return;
+      const btn = document.getElementById("btn-draft-plan");
+      const status = document.getElementById("plan-status");
+      btn.disabled = true;
+      status.innerHTML = '<div class="alert warn">Planning with local model (temperature 0)...</div>';
+      try {
+        const res = await api("/api/plan", {
+          method: "POST",
+          body: JSON.stringify({
+            feature,
+            yes_dirty: document.getElementById("plan-yes-dirty").checked,
+          }),
+        });
+        state.draftModules = res.modules || [];
+        status.innerHTML = `<div class="alert ok">Drafted ${state.draftModules.length} module(s). Review examples &amp; criteria before saving.</div>`;
+        renderPlanCards();
+      } catch (err) {
+        status.innerHTML = `<div class="alert err">${escapeHtml(err.message)}</div>`;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function syncDraftCard(idx) {
+      const card = document.querySelector(`[data-draft-idx="${idx}"]`);
+      if (!card) return;
+      const mod = state.draftModules[idx];
+      mod.id = card.querySelector(".d-id").value.trim();
+      mod.name = card.querySelector(".d-name").value.trim();
+      mod.goal = card.querySelector(".d-goal").value.trim();
+      mod.files = card.querySelector(".d-files").value
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => {
+          const i = l.indexOf(":");
+          return i > 0 ? { action: l.slice(0, i).trim(), path: l.slice(i + 1).trim() } : { action: "create", path: l };
+        });
+      mod.allowed_imports = card.querySelector(".d-imports").value.split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean);
+      mod.interfaces = card.querySelector(".d-ifaces").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      mod.depends_on = card.querySelector(".d-deps").value.split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean);
+      mod.acceptance_criteria = card.querySelector(".d-criteria").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      mod.examples = card.querySelector(".d-examples").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    }
+
+    function syncAllDrafts() {
+      state.draftModules.forEach((_, idx) => syncDraftCard(idx));
+    }
+
+    function moveDraftCard(idx, delta) {
+      syncAllDrafts();
+      const target = idx + delta;
+      if (target < 0 || target >= state.draftModules.length) return;
+      const [item] = state.draftModules.splice(idx, 1);
+      state.draftModules.splice(target, 0, item);
+      renderPlanCards();
+    }
+
+    function deleteDraftCard(idx) {
+      syncAllDrafts();
+      state.draftModules.splice(idx, 1);
+      renderPlanCards();
+    }
+
+    function renderPlanCards() {
+      const container = document.getElementById("plan-cards");
+      container.innerHTML = "";
+      state.draftModules.forEach((mod, idx) => {
+        const div = document.createElement("div");
+        div.className = "card";
+        div.dataset.draftIdx = idx;
+        const filesTxt = (mod.files || []).map((f) => `${f.action}: ${f.path}`).join("\n");
+        div.innerHTML = `
+          <div class="alert warn"><strong>AI-drafted spec. Review the examples and acceptance criteria before running.</strong></div>
+          <div class="row">
+            <input class="d-id" value="${escapeAttr(mod.id)}" placeholder="Module ID" />
+            <input class="d-name" value="${escapeAttr(mod.name)}" placeholder="Title" />
+            <button class="small" onclick="moveDraftCard(${idx}, -1)">Up</button>
+            <button class="small" onclick="moveDraftCard(${idx}, 1)">Down</button>
+            <button class="small danger" onclick="deleteDraftCard(${idx})">Delete</button>
+          </div>
+          <input class="d-goal" value="${escapeAttr(mod.goal)}" placeholder="Goal" />
+          <div class="split">
+            <div>
+              <div class="muted">Files (action: path)</div>
+              <textarea class="code d-files" rows="3">${escapeHtml(filesTxt)}</textarea>
+              <div class="muted" style="margin-top:6px;">Allowed Imports</div>
+              <input class="d-imports" value="${escapeAttr((mod.allowed_imports || []).join(", "))}" />
+              <div class="muted" style="margin-top:6px;">Depends On</div>
+              <input class="d-deps" value="${escapeAttr((mod.depends_on || []).join(", "))}" />
+            </div>
+            <div>
+              <div class="muted">Interfaces</div>
+              <textarea class="code d-ifaces" rows="2">${escapeHtml((mod.interfaces || []).join("\n"))}</textarea>
+              <div class="muted" style="margin-top:6px;">Acceptance Criteria</div>
+              <textarea class="code d-criteria" rows="3">${escapeHtml((mod.acceptance_criteria || []).join("\n"))}</textarea>
+              <div class="muted" style="margin-top:6px;">Examples (3 to 5)</div>
+              <textarea class="code d-examples" rows="3">${escapeHtml((mod.examples || []).join("\n"))}</textarea>
+            </div>
+          </div>
+        `;
+        container.appendChild(div);
+      });
+    }
+
+    async function validatePlanDraft() {
+      syncAllDrafts();
+      const box = document.getElementById("plan-status");
+      try {
+        const res = await api("/api/plan/validate", {
+          method: "POST",
+          body: JSON.stringify({ modules: state.draftModules }),
+        });
+        if (res.valid) {
+          box.innerHTML = '<div class="alert ok">Plan passed deterministic validation.</div>';
+        } else {
+          box.innerHTML = '<div class="alert err">' + res.errors.map((e) => `<div>• ${escapeHtml(e)}</div>`).join("") + '</div>';
+        }
+      } catch (err) {
+        box.innerHTML = `<div class="alert err">${escapeHtml(err.message)}</div>`;
+      }
+    }
+
+    async function approvePlanDraft() {
+      syncAllDrafts();
+      const box = document.getElementById("plan-status");
+      try {
+        const res = await api("/api/plan/approve", {
+          method: "POST",
+          body: JSON.stringify({ modules: state.draftModules }),
+        });
+        box.innerHTML = `<div class="alert ok">Wrote ${res.written.join(", ")}. Opening Spec Editor for final review before running.</div>`;
+        await loadModules();
+        if (state.draftModules.length > 0) {
+          selectModule(state.draftModules[0].id);
+        }
+        switchTab("spec");
+      } catch (err) {
+        box.innerHTML = `<div class="alert err">${escapeHtml(err.message)}</div>`;
+      }
+    }
+
+    async function startRun(runAll) {
+      const url = runAll ? "/api/run/all" : "/api/run";
+      const body = {
+        module_id: runAll ? null : state.selectedModuleId,
+        yes_dirty: document.getElementById("run-yes-dirty").checked,
+        confirm_writes: document.getElementById("run-confirm-writes").checked,
+      };
+      try {
+        await api(url, { method: "POST", body: JSON.stringify(body) });
+        startJobPolling();
+      } catch (err) {
+        alert(err.message);
+      }
+    }
+
+    async function stopRun() {
+      await api("/api/run/stop", { method: "POST" });
+      await pollJob();
+    }
+
+    async function undoLastRun() {
+      const mod = state.selectedModuleId;
+      if (!mod) return alert("Select a module first.");
+      try {
+        const preview = await api("/api/run/undo", {
+          method: "POST",
+          body: JSON.stringify({ module_id: mod, confirm: false }),
+        });
+        if (!confirm(`Undo last run for '${mod}' on ${preview.branch} back to snapshot ${preview.target_commit.slice(0, 7)}?`)) {
+          return;
+        }
+        await api("/api/run/undo", {
+          method: "POST",
+          body: JSON.stringify({ module_id: mod, confirm: true }),
+        });
+        await refreshAll();
+      } catch (err) {
+        alert(err.message);
+      }
+    }
+
+    async function resetSelectedModule() {
+      const mod = state.selectedModuleId;
+      if (!mod) return alert("Select a module first.");
+      try {
+        const preview = await api("/api/reset", {
+          method: "POST",
+          body: JSON.stringify({ module_id: mod, confirm: false }),
+        });
+        const dirtyNote = preview.dirty_paths.length ? `\nWill discard:\n${preview.dirty_paths.join("\n")}` : "";
+        if (!confirm(`Reset '${mod}' on ${preview.branch} to ${preview.target_commit.slice(0, 7)}?${dirtyNote}`)) {
+          return;
+        }
+        await api("/api/reset", {
+          method: "POST",
+          body: JSON.stringify({ module_id: mod, confirm: true }),
+        });
+        await refreshAll();
+      } catch (err) {
+        alert(err.message);
+      }
+    }
+
+    function startJobPolling() {
+      clearInterval(state.pollTimer);
+      pollJob();
+      state.pollTimer = setInterval(pollJob, 1200);
+    }
+
+    async function pollJob() {
+      const job = await api("/api/job");
+      const summary = document.getElementById("job-summary");
+      summary.textContent = `Job ${job.job_id || "-"} | status: ${job.status} | module: ${job.current_module || "-"} | run: ${job.run_name || "-"}`;
+
+      const bar = document.getElementById("steps-bar");
+      const activeSteps = new Set((job.steps || []).map((s) => s.step));
+      bar.innerHTML = ["coder", "tester", "tests", "fixer", "reviewer"].map((s) => {
+        return `<span class="step-chip ${activeSteps.has(s) ? "active" : ""}">${s}</span>`;
+      }).join("");
+
+      const lines = [
+        ...(job.events || []),
+        "",
+        ...(job.steps || []).map((s) => `[${s.module_id}] ${s.step}: ${s.file}`),
+      ];
+      if (job.error) lines.push("", `ERROR: ${job.error}`);
+      document.getElementById("job-events").textContent = lines.join("\n") || "Idle.";
+
+      if (!job.running && state.pollTimer) {
+        clearInterval(state.pollTimer);
+        state.pollTimer = null;
+        await loadModules();
+        await loadProject();
+      }
+    }
+
+    async function loadResults(fileOverride = null) {
+      const q = fileOverride ? `?file=${encodeURIComponent(fileOverride)}` : "";
+      const data = await api(`/api/results${q}`);
+      const list = document.getElementById("result-file-list");
+      list.innerHTML = "";
+      (data.files || []).forEach((f) => {
+        const el = document.createElement("div");
+        el.className = "mod-item" + (data.selected_file === f ? " active" : "");
+        el.textContent = f;
+        el.onclick = () => loadResults(f);
+        list.appendChild(el);
+      });
+      document.getElementById("result-file-name").textContent = data.selected_file || "-";
+      document.getElementById("result-file-content").textContent = data.selected_content || "(no files generated yet)";
+      document.getElementById("result-git-diff").textContent = data.git_diff || (data.git_dirty.length ? data.git_dirty.join("\n") : "(clean working tree)");
+      document.getElementById("result-test-output").textContent = data.latest_test_output || "(no test runs logged yet)";
+
+      state.logs = data.logs || [];
+      const sel = document.getElementById("result-log-select");
+      sel.innerHTML = state.logs.map((l, idx) => `<option value="${idx}">${escapeHtml(l.module_id)} / ${escapeHtml(l.step_file)}</option>`).join("");
+      showSelectedLog();
+
+      const activityEl = document.getElementById("result-activity");
+      if (activityEl) {
+        const evs = data.audit_events || [];
+        activityEl.textContent = evs.length
+          ? evs.slice().reverse().map((e) => JSON.stringify(e)).join("\n")
+          : "(no activity logged yet)";
+      }
+    }
+
+    function showSelectedLog() {
+      const sel = document.getElementById("result-log-select");
+      const idx = parseInt(sel.value || "0", 10);
+      const entry = state.logs[idx];
+      document.getElementById("result-log-content").textContent = entry ? entry.content : "(no logs yet)";
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+    function escapeAttr(s) {
+      return escapeHtml(s).replace(/"/g, "&quot;");
+    }
+
+    async function refreshAll() {
+      const proj = await loadProject();
+      if (!proj.desktop_mode || proj.granted) {
+        await loadModules();
+      } else {
+        state.modules = [];
+        renderSidebarModules();
+        renderSpecCards();
+      }
+      await loadHealth(false);
+    }
+
+    refreshAll();
+  </script>
+</body>
+</html>

@@ -1,29 +1,37 @@
-"""Phase 10 local offline FastAPI web UI bound strictly to 127.0.0.1."""
+"""Phase 10 & 11 local offline FastAPI web UI bound strictly to 127.0.0.1."""
 
 from __future__ import annotations
 
+import hmac
+import os
+import socket
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from localcode.audit_log import append_audit_event, read_audit_events
 from localcode.config import LocalCodeConfig, load_config
 from localcode.git_ops import (
     DirtyWorkingTreeError,
     GitError,
     current_branch,
     get_git_diff,
+    get_head_commit,
     is_dirty,
     is_git_repo,
     list_dirty_paths,
+    rollback_to_commit,
 )
 from localcode.graph.workflow import run_module
 from localcode.import_validator import validate_planned_imports
@@ -37,7 +45,7 @@ from localcode.planner import (
     write_approved_plan,
 )
 from localcode.runner import check_dependencies_passing, reset_module, run_all_modules
-from localcode.sandbox import check_non_throwaway_project
+from localcode.sandbox import check_docker_daemon, check_non_throwaway_project
 from localcode.workspace import (
     ModuleSpecError,
     PathJailError,
@@ -55,6 +63,7 @@ from localcode.workspace import (
 STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
 ALLOWED_BIND_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 AI_DRAFT_WARNING = "AI-drafted spec. Review the examples and acceptance criteria before running."
+_LOCALCODE_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 SPEC_TEMPLATE = """# Module: Example Module
 ## Goal
@@ -82,23 +91,33 @@ class ProjectSelectRequest(BaseModel):
     init_if_missing: bool = True
 
 
+class GrantRequest(BaseModel):
+    path: str = Field(min_length=1)
+    confirmed: bool = False
+    init_if_missing: bool = True
+
+
 class SpecValidateRequest(BaseModel):
     module_id: str = "draft"
     markdown: str = ""
+    project_root: str | None = None
 
 
 class SpecSaveRequest(BaseModel):
     module_id: str = Field(min_length=1)
     markdown: str = Field(min_length=1)
+    project_root: str | None = None
 
 
 class PlanDraftRequest(BaseModel):
     feature: str = Field(min_length=1)
     yes_dirty: bool = False
+    project_root: str | None = None
 
 
 class PlanModulesPayload(BaseModel):
     modules: list[PlannedModule]
+    project_root: str | None = None
 
 
 class RunModuleRequest(BaseModel):
@@ -106,11 +125,90 @@ class RunModuleRequest(BaseModel):
     yes_dirty: bool = False
     confirm_writes: bool = False
     run_name: str | None = None
+    project_root: str | None = None
 
 
 class ResetRequest(BaseModel):
     module_id: str = Field(min_length=1)
     confirm: bool = False
+    project_root: str | None = None
+
+
+def _protected_system_dirs() -> list[tuple[str, Path]]:
+    """Return protected OS/user directories that must never be granted as workspaces."""
+    candidates: list[tuple[str, str | Path | None]] = [
+        ("C:\\Windows", os.environ.get("WINDIR") or os.environ.get("SystemRoot") or "C:\\Windows"),
+        ("Program Files", os.environ.get("ProgramFiles") or "C:\\Program Files"),
+        ("Program Files (x86)", os.environ.get("ProgramFiles(x86)") or "C:\\Program Files (x86)"),
+        ("ProgramW6432", os.environ.get("ProgramW6432")),
+        ("ProgramData", os.environ.get("ProgramData") or "C:\\ProgramData"),
+        ("AppData", os.environ.get("APPDATA")),
+        ("LocalAppData", os.environ.get("LOCALAPPDATA")),
+        ("AppData", Path.home() / "AppData"),
+    ]
+    out: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+    for label, raw in candidates:
+        if not raw:
+            continue
+        try:
+            resolved = Path(raw).resolve()
+        except OSError:
+            continue
+        # Walk up to AppData root if APPDATA/LOCALAPPDATA points to Roaming/Local
+        if label in {"AppData", "LocalAppData"} and resolved.parent.name.lower() == "appdata":
+            resolved = resolved.parent
+        if resolved not in seen:
+            seen.add(resolved)
+            out.append((label, resolved))
+    return out
+
+
+def validate_safe_project_folder(
+    candidate: Path | str,
+    *,
+    repo_root: Path | None = None,
+) -> Path:
+    """Validate candidate is a real directory and refuse all dangerous/protected paths."""
+    raw_path = Path(candidate).expanduser()
+    if not raw_path.exists():
+        raise HTTPException(status_code=400, detail=f"Directory does not exist: {raw_path}")
+    resolved = raw_path.resolve()
+    if not resolved.is_dir():
+        raise HTTPException(status_code=400, detail=f"Path is not a directory: {resolved}")
+
+    # 1. Drive roots (e.g. C:\, D:\, /)
+    if resolved == Path(resolved.anchor) or len(resolved.parts) <= 1:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Refused dangerous folder: drive root {str(resolved)!r} cannot be granted.",
+        )
+
+    # 2. User home folder itself
+    home = Path.home().resolve()
+    if resolved == home:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Refused dangerous folder: your user home folder ({home}) itself cannot be granted.",
+        )
+
+    # 3. Any folder inside the localcode repo
+    repo = (repo_root or _LOCALCODE_REPO_ROOT).resolve()
+    if resolved == repo or resolved.is_relative_to(repo):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Refused dangerous folder: {resolved} is inside the localcode repository ({repo}).",
+        )
+
+    # 4. System and AppData directories (exact or nested inside)
+    for label, protected in _protected_system_dirs():
+        if resolved == protected or resolved.is_relative_to(protected):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Refused dangerous folder: {resolved} is inside protected directory {label} ({protected}).",
+            )
+
+    return resolved
 
 
 class _StopRequestedError(OllamaError):
@@ -161,19 +259,49 @@ class JobSnapshot:
 
 
 class _UIRuntime:
-    """Thread-safe holder for selected project root and single-active-job state."""
+    """Thread-safe holder for granted project root, auth config, and single active job."""
 
     def __init__(
         self,
-        project_root: Path,
+        project_root: Path | None,
+        *,
+        desktop_mode: bool = False,
+        auth_token: str | None = None,
+        bound_port: int | None = None,
         client_factory: Callable[[LocalCodeConfig], Any] | None = None,
     ) -> None:
         self.lock = threading.Lock()
-        self.project_root = project_root.resolve()
+        self.desktop_mode = desktop_mode
+        self.auth_token = auth_token
+        self.bound_port = bound_port
+        self.granted_root: Path | None = (
+            None if desktop_mode else (project_root or Path.cwd()).resolve()
+        )
         self.client_factory = client_factory or (lambda cfg: OllamaClient(cfg))
         self.job = JobSnapshot()
         self.stop_event = threading.Event()
         self.worker: threading.Thread | None = None
+
+    def require_root(self, claimed_root: str | None = None) -> Path:
+        """Return currently granted project root, or raise 403 if ungranted or mismatched."""
+        with self.lock:
+            root = self.granted_root
+        if root is None:
+            raise HTTPException(
+                status_code=403,
+                detail="No project folder is granted for this session. Pick and confirm a folder first.",
+            )
+        if claimed_root is not None:
+            try:
+                claimed = Path(claimed_root).expanduser().resolve()
+            except OSError as exc:
+                raise HTTPException(status_code=403, detail=f"Invalid project path: {exc}") from exc
+            if claimed != root:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Path {claimed} is outside the granted folder ({root}).",
+                )
+        return root
 
     def open_client(self, config: LocalCodeConfig) -> Any:
         return self.client_factory(config)
@@ -194,8 +322,8 @@ class _UIRuntime:
             return "fixer"
         return "step"
 
-    def collect_log_steps(self, root: Path, run_name: str) -> list[dict[str, Any]]:
-        if not run_name:
+    def collect_log_steps(self, root: Path | None, run_name: str) -> list[dict[str, Any]]:
+        if root is None or not run_name:
             return []
         try:
             run_dir = resolve_in_jail(root, f".agent/logs/{run_name}")
@@ -246,7 +374,6 @@ def _validate_spec_markdown(root: Path, cfg: LocalCodeConfig, module_id: str, ma
             except PathJailError as exc:
                 errors.append(str(exc))
 
-        # Validate Allowed imports against stdlib, declared deps, project modules, and sibling specs
         sibling_imports: list[str] = []
         try:
             for _, sib in discover_module_specs(root):
@@ -280,18 +407,102 @@ def _validate_spec_markdown(root: Path, cfg: LocalCodeConfig, module_id: str, ma
     return {"valid": not errors, "errors": errors, "parsed": parsed_summary}
 
 
+def _parse_host_header(raw_host: str) -> tuple[str, int | None]:
+    host_val = raw_host.strip().lower()
+    if not host_val:
+        return "", None
+    if host_val.startswith("["):
+        end_idx = host_val.find("]")
+        if end_idx == -1:
+            return "", None
+        hostname = host_val[1:end_idx]
+        rest = host_val[end_idx + 1 :]
+        if rest.startswith(":") and rest[1:].isdigit():
+            return hostname, int(rest[1:])
+        return hostname, None
+    if ":" in host_val:
+        h, p = host_val.rsplit(":", maxsplit=1)
+        if p.isdigit():
+            return h, int(p)
+        return h, None
+    return host_val, None
+
+
 def create_app(
     initial_project_root: Path | None = None,
     *,
+    desktop_mode: bool = False,
+    auth_token: str | None = None,
+    bound_port: int | None = None,
     client_factory: Callable[[LocalCodeConfig], Any] | None = None,
+    lifespan: Callable[[FastAPI], AsyncIterator[None]] | None = None,
 ) -> FastAPI:
-    """Create the offline FastAPI application for localcode ui."""
+    """Create the offline FastAPI application for localcode ui / desktop backend."""
+    effective_token = auth_token if auth_token is not None else (
+        os.environ.get("LOCALCODE_UI_TOKEN", "").strip() or None
+    )
+    if desktop_mode and not effective_token:
+        raise RuntimeError("LOCALCODE_UI_TOKEN must be set when desktop_mode=True.")
+
     state = _UIRuntime(
-        initial_project_root or Path.cwd(),
+        initial_project_root,
+        desktop_mode=desktop_mode,
+        auth_token=effective_token,
+        bound_port=bound_port,
         client_factory=client_factory,
     )
-    fastapi_app = FastAPI(title="localcode local UI", docs_url=None, redoc_url=None)
+    fastapi_app = FastAPI(
+        title="localcode local UI",
+        docs_url=None,
+        redoc_url=None,
+        lifespan=lifespan,
+    )
     fastapi_app.state.ui_runtime = state
+
+    @fastapi_app.middleware("http")
+    async def security_guard_middleware(request: Request, call_next: Any) -> Any:
+        # 1. Validate Host header (strict loopback in desktop/token mode; allow TestClient in non-token mode)
+        raw_host = request.headers.get("host", "")
+        hostname, host_port = _parse_host_header(raw_host)
+        allowed_hosts = set(ALLOWED_BIND_HOSTS)
+        if state.auth_token is None and not state.desktop_mode:
+            allowed_hosts.add("testserver")
+        if hostname not in allowed_hosts:
+            return JSONResponse(
+                {"detail": f"Forbidden Host header: {raw_host!r}"},
+                status_code=403,
+            )
+
+        # 2. Validate Origin and Sec-Fetch-Site (CORS is disabled; never allow external origins)
+        fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+        if fetch_site == "cross-site":
+            return JSONResponse({"detail": "Cross-site requests are forbidden."}, status_code=403)
+
+        origin = request.headers.get("origin")
+        if origin is not None:
+            parsed_origin = urlparse(origin.strip())
+            orig_host = (parsed_origin.hostname or "").lower()
+            expected_port = state.bound_port or host_port
+            if (
+                parsed_origin.scheme not in {"http", "https"}
+                or orig_host not in ALLOWED_BIND_HOSTS
+                or (expected_port is not None and parsed_origin.port not in {None, expected_port})
+            ):
+                return JSONResponse(
+                    {"detail": f"Forbidden Origin header: {origin!r}"},
+                    status_code=403,
+                )
+
+        # 3. Require one-time token header on EVERY request when auth_token is configured
+        if state.auth_token is not None:
+            provided = request.headers.get("x-localcode-token", "")
+            if not provided or not hmac.compare_digest(provided, state.auth_token):
+                return JSONResponse(
+                    {"detail": "Unauthorized: missing or invalid X-Localcode-Token header."},
+                    status_code=401,
+                )
+
+        return await call_next(request)
 
     @fastapi_app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
@@ -302,17 +513,52 @@ def create_app(
 
     @fastapi_app.get("/api/project")
     def get_project() -> dict[str, Any]:
-        root = state.project_root
+        with state.lock:
+            root = state.granted_root
+        if root is None:
+            return {
+                "granted": False,
+                "desktop_mode": state.desktop_mode,
+                "project_root": None,
+                "initialized": False,
+                "is_git": False,
+                "branch": "",
+                "dirty": False,
+                "sandbox": "docker" if state.desktop_mode else "none",
+                "model": LocalCodeConfig().model,
+                "num_ctx": LocalCodeConfig().num_ctx,
+                "reviewer_enabled": False,
+                "non_throwaway": False,
+                "non_throwaway_reason": "",
+                "spec_template": SPEC_TEMPLATE,
+            }
+
         cfg = load_config(root)
         git_ok = is_git_repo(root)
         non_throwaway, nt_reason = check_non_throwaway_project(root)
+        docker_ok, docker_detail = check_docker_daemon()
+        run_blocked_reason = ""
+        if state.desktop_mode:
+            if cfg.sandbox != "docker":
+                run_blocked_reason = (
+                    "Docker sandbox is mandatory in desktop mode (set sandbox: docker in .agent/config.yaml)."
+                )
+            elif not docker_ok:
+                run_blocked_reason = (
+                    f"Docker sandbox is mandatory in desktop mode, but Docker is not running ({docker_detail})."
+                )
         return {
+            "granted": True,
+            "desktop_mode": state.desktop_mode,
             "project_root": str(root),
             "initialized": (root / ".agent").is_dir(),
             "is_git": git_ok,
             "branch": current_branch(root) if git_ok else "",
             "dirty": is_dirty(root) if git_ok else False,
             "sandbox": cfg.sandbox,
+            "docker_ok": docker_ok,
+            "docker_detail": docker_detail,
+            "run_blocked_reason": run_blocked_reason,
             "model": cfg.model,
             "num_ctx": cfg.num_ctx,
             "reviewer_enabled": cfg.reviewer_enabled,
@@ -321,9 +567,51 @@ def create_app(
             "spec_template": SPEC_TEMPLATE,
         }
 
+    @fastapi_app.post("/api/grant")
+    def grant_folder(req: GrantRequest) -> dict[str, Any]:
+        if not req.confirmed:
+            raise HTTPException(
+                status_code=400,
+                detail="Explicit user confirmation is required before granting folder access.",
+            )
+        resolved = validate_safe_project_folder(req.path)
+        with state.lock:
+            if state.job.running:
+                raise HTTPException(status_code=409, detail="Cannot change granted folder while a job is running.")
+            state.granted_root = resolved
+        if req.init_if_missing and not (resolved / ".agent").is_dir():
+            init_project(
+                resolved,
+                add_gitignore=True,
+                default_sandbox="docker" if state.desktop_mode else "none",
+            )
+        append_audit_event(resolved, "grant", folder=str(resolved), desktop_mode=state.desktop_mode)
+        return get_project()
+
+    @fastapi_app.post("/api/grant/revoke")
+    def revoke_grant() -> dict[str, Any]:
+        prev_root: Path | None
+        with state.lock:
+            if state.job.running:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Stop the running job before revoking folder access.",
+                )
+            prev_root = state.granted_root
+            state.granted_root = None
+            state.job = JobSnapshot()
+        if prev_root is not None and prev_root.is_dir():
+            append_audit_event(prev_root, "revoke", folder=str(prev_root))
+        return {"granted": False, "revoked": True}
+
     @fastapi_app.get("/api/project/browse")
     def browse_dirs(dir: str = Query(default="")) -> dict[str, Any]:
-        base = Path(dir).resolve() if dir.strip() else state.project_root
+        if state.desktop_mode:
+            raise HTTPException(
+                status_code=403,
+                detail="Directory browsing is handled by the native folder picker in desktop mode.",
+            )
+        base = Path(dir).resolve() if dir.strip() else state.require_root()
         if not base.is_dir():
             raise HTTPException(status_code=400, detail=f"Not a directory: {base}")
         subdirs = []
@@ -341,13 +629,18 @@ def create_app(
 
     @fastapi_app.post("/api/project")
     def select_project(req: ProjectSelectRequest) -> dict[str, Any]:
+        if state.desktop_mode:
+            raise HTTPException(
+                status_code=403,
+                detail="Use /api/grant with explicit confirmation in desktop mode.",
+            )
         candidate = Path(req.path).expanduser().resolve()
         if not candidate.is_dir():
             raise HTTPException(status_code=400, detail=f"Directory does not exist: {candidate}")
         with state.lock:
             if state.job.running:
                 raise HTTPException(status_code=409, detail="Cannot switch project while a job is running.")
-            state.project_root = candidate
+            state.granted_root = candidate
         if req.init_if_missing and not (candidate / ".agent").is_dir():
             init_project(candidate, add_gitignore=True)
         return get_project()
@@ -356,8 +649,9 @@ def create_app(
     def get_health(probe: bool = False) -> dict[str, Any]:
         from localcode import cli as cli_mod
 
-        root = state.project_root
-        cfg = load_config(root)
+        with state.lock:
+            root = state.granted_root
+        cfg = load_config(root) if root is not None else LocalCodeConfig(sandbox="docker" if state.desktop_mode else "none")
 
         items, all_ok, gpu_pct = cli_mod.collect_health_report(
             cfg,
@@ -367,16 +661,20 @@ def create_app(
             client_factory=state.client_factory,
         )
 
+        ollama_exposed = any(
+            i.name == "OLLAMA_HOST (localhost only)" and i.status == "FAIL" for i in items
+        )
         return {
             "all_ok": all_ok,
             "gpu_percent": gpu_pct,
             "sandbox": cfg.sandbox,
+            "ollama_exposed": ollama_exposed,
             "checks": [{"name": i.name, "status": i.status, "detail": i.detail} for i in items],
         }
 
     @fastapi_app.get("/api/modules")
     def get_modules() -> dict[str, Any]:
-        root = state.project_root
+        root = state.require_root()
         modules_dir = resolve_in_jail(root, ".agent/modules")
         status_modules = load_status(root).get("modules", {})
         items: list[dict[str, Any]] = []
@@ -417,13 +715,13 @@ def create_app(
 
     @fastapi_app.post("/api/specs/validate")
     def validate_spec_endpoint(req: SpecValidateRequest) -> dict[str, Any]:
-        root = state.project_root
+        root = state.require_root(req.project_root)
         cfg = load_config(root)
         return _validate_spec_markdown(root, cfg, req.module_id, req.markdown)
 
     @fastapi_app.post("/api/specs")
     def save_spec(req: SpecSaveRequest) -> dict[str, Any]:
-        root = state.project_root
+        root = state.require_root(req.project_root)
         cfg = load_config(root)
         safe_id = _safe_module_id(req.module_id)
         validation = _validate_spec_markdown(root, cfg, safe_id, req.markdown)
@@ -436,6 +734,12 @@ def create_app(
         spec_path.parent.mkdir(parents=True, exist_ok=True)
         normalized = req.markdown.rstrip() + "\n"
         spec_path.write_text(normalized, encoding="utf-8")
+        append_audit_event(
+            root,
+            "file_write",
+            path=spec_path.relative_to(root).as_posix(),
+            mode="spec_save",
+        )
 
         st = load_status(root).get("modules", {})
         if safe_id not in st:
@@ -449,17 +753,19 @@ def create_app(
 
     @fastapi_app.delete("/api/specs/{module_id}")
     def delete_spec(module_id: str) -> dict[str, Any]:
-        root = state.project_root
+        root = state.require_root()
         safe_id = _safe_module_id(module_id)
         spec_path = resolve_in_jail(root, f".agent/modules/{safe_id}.md")
         if not spec_path.is_file():
             raise HTTPException(status_code=404, detail=f"Module spec {safe_id} not found.")
+        rel = spec_path.relative_to(root).as_posix()
         spec_path.unlink()
+        append_audit_event(root, "file_delete", path=rel, mode="spec_delete")
         return {"deleted": safe_id}
 
     @fastapi_app.post("/api/plan")
     def draft_plan(req: PlanDraftRequest) -> dict[str, Any]:
-        root = state.project_root
+        root = state.require_root(req.project_root)
         cfg = load_config(root)
         with state.lock:
             if state.job.running:
@@ -488,7 +794,7 @@ def create_app(
 
     @fastapi_app.post("/api/plan/validate")
     def validate_plan_draft(payload: PlanModulesPayload) -> dict[str, Any]:
-        root = state.project_root
+        root = state.require_root(payload.project_root)
         cfg = load_config(root)
         plan = FeaturePlan(modules=payload.modules)
         res = validate_feature_plan(plan, root, cfg)
@@ -500,7 +806,7 @@ def create_app(
 
     @fastapi_app.post("/api/plan/approve")
     def approve_plan(payload: PlanModulesPayload) -> dict[str, Any]:
-        root = state.project_root
+        root = state.require_root(payload.project_root)
         cfg = load_config(root)
         plan = FeaturePlan(modules=payload.modules)
         val = validate_feature_plan(plan, root, cfg)
@@ -524,8 +830,21 @@ def create_app(
         }
 
     def _start_run_job(req: RunModuleRequest, *, run_all: bool) -> dict[str, Any]:
-        root = state.project_root
+        root = state.require_root(req.project_root)
         cfg = load_config(root)
+
+        if state.desktop_mode:
+            if cfg.sandbox != "docker":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Docker sandbox is mandatory in desktop mode (sandbox: none is not allowed).",
+                )
+            docker_ok, docker_detail = check_docker_daemon()
+            if not docker_ok:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Docker sandbox is mandatory in desktop mode, but Docker daemon is not running: {docker_detail}",
+                )
 
         if not (root / ".agent").is_dir():
             raise HTTPException(status_code=400, detail="Project is not initialized (.agent/ missing).")
@@ -662,8 +981,8 @@ def create_app(
 
     @fastapi_app.get("/api/job")
     def get_job() -> dict[str, Any]:
-        root = state.project_root
         with state.lock:
+            root = state.granted_root
             j = state.job
             run_name = j.run_name
             snapshot = {
@@ -682,9 +1001,56 @@ def create_app(
         snapshot["steps"] = state.collect_log_steps(root, run_name)
         return snapshot
 
+    @fastapi_app.post("/api/run/undo")
+    def undo_last_run(req: ResetRequest) -> dict[str, Any]:
+        root = state.require_root(req.project_root)
+        with state.lock:
+            if state.job.running:
+                raise HTTPException(status_code=409, detail="Cannot undo while a job is running.")
+        if not is_git_repo(root):
+            raise HTTPException(status_code=400, detail="Project is not a git repository.")
+        branch = current_branch(root)
+        if not branch.startswith("agent/"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Refused undo on non-agent branch {branch!r}.",
+            )
+        st = load_status(root).get("modules", {}).get(req.module_id, {})
+        snap = str(st.get("snapshot_commit", "") if isinstance(st, dict) else "").strip()
+        if not snap:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No pre-run snapshot commit recorded for {req.module_id}.",
+            )
+        dirty_paths = list_dirty_paths(root)
+        if not req.confirm:
+            return {
+                "module_id": req.module_id,
+                "confirmed": False,
+                "branch": branch,
+                "target_commit": snap,
+                "dirty_paths": dirty_paths,
+            }
+        restored = rollback_to_commit(root, snap, clean_untracked=True)
+        append_audit_event(
+            root,
+            "rollback",
+            module_id=req.module_id,
+            branch=branch,
+            target_commit=restored,
+        )
+        return {
+            "module_id": req.module_id,
+            "confirmed": True,
+            "branch": branch,
+            "target_commit": snap,
+            "restored_commit": restored,
+            "dirty_paths": dirty_paths,
+        }
+
     @fastapi_app.post("/api/reset")
     def reset_endpoint(req: ResetRequest) -> dict[str, Any]:
-        root = state.project_root
+        root = state.require_root(req.project_root)
         with state.lock:
             if state.job.running:
                 raise HTTPException(status_code=409, detail="Cannot reset while a job is running.")
@@ -709,9 +1075,14 @@ def create_app(
             "dirty_paths": res.dirty_paths,
         }
 
+    @fastapi_app.get("/api/audit")
+    def get_audit(limit: int = Query(default=200, ge=1, le=1000)) -> dict[str, Any]:
+        root = state.require_root()
+        return {"events": read_audit_events(root, limit=limit)}
+
     @fastapi_app.get("/api/results")
     def get_results(module_id: str | None = None, file: str | None = None) -> dict[str, Any]:
-        root = state.project_root
+        root = state.require_root()
         cfg = load_config(root)
         excluded = set(cfg.exclude)
 
@@ -779,6 +1150,7 @@ def create_app(
             "git_dirty": dirty_list,
             "latest_test_output": latest_test_output,
             "logs": logs,
+            "audit_events": read_audit_events(root),
             "status": load_status(root),
         }
 
@@ -786,15 +1158,41 @@ def create_app(
 
 
 def start_ui_server(
-    project_root: Path,
+    project_root: Path | None,
     *,
     host: str = "127.0.0.1",
     port: int = 8765,
+    desktop_mode: bool = False,
 ) -> None:
     """Start Uvicorn serving localcode ui strictly on loopback 127.0.0.1."""
     if host not in ALLOWED_BIND_HOSTS:
         raise ValueError(
             f"Refusing non-local UI bind host {host!r}; localcode ui may only bind to 127.0.0.1."
         )
-    fastapi_app = create_app(project_root)
-    uvicorn.run(fastapi_app, host=host, port=port, log_level="info")
+
+    is_desktop = desktop_mode or os.environ.get("LOCALCODE_DESKTOP_MODE", "") == "1"
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((host, port))
+    actual_port = int(sock.getsockname()[1])
+
+    class _AnnouncingServer(uvicorn.Server):
+        async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+            await super().startup(sockets=sockets)
+            if self.started:
+                print(f"LOCALCODE_UI_URL=http://{host}:{actual_port}", flush=True)
+
+    fastapi_app = create_app(
+        project_root,
+        desktop_mode=is_desktop,
+        bound_port=actual_port,
+    )
+    config = uvicorn.Config(fastapi_app, host=host, port=actual_port, log_level="warning")
+    server = _AnnouncingServer(config)
+    try:
+        server.run(sockets=[sock])
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass

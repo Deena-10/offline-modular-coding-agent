@@ -1,0 +1,12 @@
+# Version-pinned Python lockfile for localcode (runtime + dev dependencies).
+# NOTE: Contains exact version pins only (NO --hash=sha256 entries) because
+# local pip wheel cache had 0 .whl files and offline policy forbids downloading.
+fastapi==0.168.4
+httpx==0.29.0
+langgraph==1.2.25
+pydantic==2.14.4
+pytest==9.2.0
+pyyaml==6.0.4
+rich==15.0.0
+typer==0.29.3
+uvicorn==0.58.0
