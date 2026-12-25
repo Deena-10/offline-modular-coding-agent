@@ -13,6 +13,7 @@ from localcode.git_ops import (
     current_branch,
     ensure_run_branch,
     get_head_commit,
+    is_git_repo,
     rollback_to_commit,
 )
 
@@ -102,3 +103,12 @@ def test_rollback_never_runs_git_clean_on_master_or_main(tmp_path: Path) -> None
     assert (repo / "README.md").read_text(encoding="utf-8") == "init\n"
     assert untracked.exists()
     assert untracked.read_text(encoding="utf-8") == "do not delete me\n"
+
+
+def test_is_git_repo_ignores_parent_repo(tmp_path: Path) -> None:
+    parent = _create_scratch_repo(tmp_path)
+    nested_non_repo = parent / "subworkspace"
+    nested_non_repo.mkdir()
+    assert is_git_repo(parent) is True
+    assert is_git_repo(nested_non_repo) is False
+

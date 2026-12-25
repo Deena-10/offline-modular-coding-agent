@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import re
-import shutil
 import subprocess
-import tempfile
 from collections.abc import Generator
 from pathlib import Path
 
@@ -22,6 +20,14 @@ from localcode.sandbox import (
     container_exists,
     default_docker_image_name,
     docker_image_exists,
+)
+from localcode.test_guard import (
+    TEST_WORKSPACES_ROOT,
+    assert_inside_project_repo,
+    cleanup_docker_artifacts,
+    cleanup_stale_workspaces,
+    safe_make_workspace,
+    safe_rmtree,
 )
 from localcode.test_runner import _parse_junit_xml, _parse_stdout_errors, build_test_command, run_tests
 from localcode.workspace import init_project
@@ -145,16 +151,19 @@ def test_localcode_check_reports_docker_checks_when_sandbox_docker(
 
 @pytest.fixture(scope="module")
 def docker_project_on_d() -> Generator[tuple[Path, str], None, None]:
-    """Create a temporary project on D: (if writable, else system temp) and build its sandbox image."""
+    """Create a temporary project inside D:\\Local Code Agent\\.test_workspaces\\ and build its sandbox image."""
     if not _DOCKER_OK:
         pytest.skip(f"Docker daemon is not running: {_DOCKER_REASON}")
 
-    d_root = Path("D:/")
-    base_dir = d_root if d_root.exists() else None
-    try:
-        proj = Path(tempfile.mkdtemp(prefix="localcode_p5b_", dir=str(base_dir) if base_dir else None)).resolve()
-    except OSError:
-        proj = Path(tempfile.mkdtemp(prefix="localcode_p5b_")).resolve()
+    cleanup_stale_workspaces(prefixes=("localcode_p5b_",))
+    cleanup_docker_artifacts(
+        container_prefixes=("localcode-hang-", "localcode-pids-"),
+        image_prefixes=("localcode-localcode-p5b-", "localcode-p5b-"),
+    )
+
+    proj = safe_make_workspace(prefix="localcode_p5b_")
+    assert assert_inside_project_repo(proj, require_test_workspaces=True) == proj
+    assert TEST_WORKSPACES_ROOT.resolve() in proj.parents
 
     image_name = default_docker_image_name(proj)
     try:
@@ -171,8 +180,12 @@ def docker_project_on_d() -> Generator[tuple[Path, str], None, None]:
         assert docker_image_exists(image_name)
         yield proj, image_name
     finally:
-        subprocess.run(["docker", "rmi", "-f", image_name], capture_output=True, check=False)
-        shutil.rmtree(proj, ignore_errors=True)
+        cleanup_docker_artifacts(
+            image_names=[image_name],
+            container_prefixes=("localcode-hang-", "localcode-pids-"),
+            image_prefixes=("localcode-localcode-p5b-", "localcode-p5b-"),
+        )
+        safe_rmtree(proj)
 
 
 def test_real_docker_pass_and_fail_match_host(docker_project_on_d: tuple[Path, str]) -> None:
@@ -252,8 +265,11 @@ def test_real_docker_blocks_network_and_outside_file_reads(
     assert net_res.passed is False
     assert net_res.category == "test_failure"
 
-    # 2. Test trying to read a file outside project_root must fail inside mounted /app jail
-    outside_secret = proj.parent / f"localcode_outside_secret_{proj.name}.txt"
+    # 2. Test trying to read a file outside project_root (but still inside .test_workspaces/) must fail inside mounted /app jail
+    outside_secret = assert_inside_project_repo(
+        proj.parent / f"localcode_outside_secret_{proj.name}.txt",
+        require_test_workspaces=True,
+    )
     outside_secret.write_text("TOP_SECRET_VALUE\n", encoding="utf-8")
     try:
         (proj / "tests" / "test_calc.py").write_text(
@@ -267,7 +283,7 @@ def test_real_docker_blocks_network_and_outside_file_reads(
         assert fs_res.passed is False
         assert fs_res.category == "test_failure"
     finally:
-        outside_secret.unlink(missing_ok=True)
+        safe_rmtree(outside_secret)
 
 
 def test_real_docker_timeout_kills_container_and_leaves_none_running(

@@ -10,3 +10,7 @@ venv/
 .pytest_cache/
 .coverage
 .agent/
+.test_workspaces/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+desktop/dist/

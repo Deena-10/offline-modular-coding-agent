@@ -35,3 +35,4 @@ localcode = ["ui_static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "--basetemp=.test_workspaces/pytest"

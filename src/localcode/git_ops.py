@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from collections.abc import Callable, Sequence
@@ -41,9 +42,13 @@ def _run_git(
 
 
 def is_git_repo(project_root: Path) -> bool:
-    """Return True if project_root is inside a git working tree."""
-    res = _run_git(project_root, ["rev-parse", "--is-inside-work-tree"], check=False)
-    return res.returncode == 0 and res.stdout.strip() == "true"
+    """Return True if project_root itself is a git repository root (never match an ancestor repo)."""
+    root = project_root.resolve()
+    res = _run_git(root, ["rev-parse", "--show-toplevel"], check=False)
+    if res.returncode != 0 or not res.stdout.strip():
+        return False
+    toplevel = Path(res.stdout.strip()).resolve()
+    return os.path.normcase(str(toplevel)) == os.path.normcase(str(root))
 
 
 def is_dirty(project_root: Path) -> bool:

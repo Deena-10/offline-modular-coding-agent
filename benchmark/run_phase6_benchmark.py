@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import subprocess
-import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +17,7 @@ from localcode.config import LocalCodeConfig
 from localcode.llm.client import OllamaClient
 from localcode.planner import PlanValidationError, plan_feature, write_approved_plan
 from localcode.runner import run_all_modules
+from localcode.test_guard import cleanup_stale_workspaces, safe_make_workspace, safe_rmtree
 from localcode.workspace import init_project
 
 from run_benchmark import NEW_SPECS_DIR, ORIG_SPECS_DIR, _run_suite, _summarize
@@ -69,7 +68,7 @@ def run_planner_eval(client: OllamaClient, console: Console) -> list[dict[str, A
 
     for feat_id, prompt_text in FIVE_FEATURE_REQUESTS:
         console.print(f"\n[cyan][Planner Eval] {feat_id}[/cyan]: {prompt_text}")
-        scratch = Path(tempfile.mkdtemp(prefix=f"localcode_{feat_id}_"))
+        scratch = safe_make_workspace(prefix=f"bench6_{feat_id}_")
         t0 = time.monotonic()
         plan_valid = False
         plan_error = ""
@@ -96,7 +95,7 @@ def run_planner_eval(client: OllamaClient, console: Console) -> list[dict[str, A
             except PlanValidationError as exc:
                 plan_error = str(exc).splitlines()[0][:140]
         finally:
-            shutil.rmtree(scratch, ignore_errors=True)
+            safe_rmtree(scratch)
 
         elapsed = round(time.monotonic() - t0, 2)
         rows.append(
@@ -216,6 +215,7 @@ def _write_markdown(cache: dict[str, Any], console: Console) -> None:
 
 
 def main() -> None:
+    cleanup_stale_workspaces(prefixes=("bench6_", "bench_"))
     parser = argparse.ArgumentParser(description="Run Phase 6 Planner & Reviewer benchmarks.")
     parser.add_argument(
         "--mode",

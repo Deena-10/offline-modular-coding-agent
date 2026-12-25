@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import shutil
 import subprocess
-import tempfile
 import time
 from collections import Counter
 from datetime import datetime, timezone
@@ -19,6 +18,12 @@ from localcode.config import LocalCodeConfig
 from localcode.llm.client import OllamaClient
 from localcode.runner import run_all_modules
 from localcode.sandbox import build_sandbox_image, default_docker_image_name
+from localcode.test_guard import (
+    cleanup_docker_artifacts,
+    cleanup_stale_workspaces,
+    safe_make_workspace,
+    safe_rmtree,
+)
 from localcode.workspace import init_project
 
 from run_benchmark import NEW_SPECS_DIR, ORIG_SPECS_DIR, _run_suite, _summarize
@@ -54,7 +59,7 @@ def _run_chain_once(
     run_id: str,
     console: Console,
 ) -> dict[str, Any]:
-    scratch = Path(tempfile.mkdtemp(prefix="localcode_chain_"))
+    scratch = safe_make_workspace(prefix="bench8_chain_")
     t0 = time.monotonic()
     built_image = ""
     try:
@@ -83,9 +88,11 @@ def _run_chain_once(
             event_callback=console.print,
         )
     finally:
-        if built_image:
-            subprocess.run(["docker", "rmi", "-f", built_image], capture_output=True, check=False)
-        shutil.rmtree(scratch, ignore_errors=True)
+        cleanup_docker_artifacts(
+            image_names=[built_image] if built_image else (),
+            image_prefixes=("localcode-bench8-chain-",),
+        )
+        safe_rmtree(scratch)
 
     elapsed = round(time.monotonic() - t0, 2)
     rows = []
@@ -109,6 +116,8 @@ def _run_chain_once(
 
 
 def main() -> None:
+    cleanup_stale_workspaces(prefixes=("bench8_", "bench_"))
+    cleanup_docker_artifacts(image_prefixes=("localcode-bench8-chain-",))
     parser = argparse.ArgumentParser(description="Run Phase 8 chained & regression benchmarks.")
     parser.add_argument("--chain-runs", type=int, default=3, help="Number of times to run the 3-spec chain.")
     parser.add_argument("--skip-regression", action="store_true", help="Skip the 15-spec regression run.")

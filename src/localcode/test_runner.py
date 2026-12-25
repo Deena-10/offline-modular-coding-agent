@@ -6,9 +6,9 @@ import hashlib
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 import warnings
@@ -576,10 +576,14 @@ def run_tests(
                 except OSError:
                     pass
 
-    with tempfile.TemporaryDirectory(prefix="localcode_junit_") as tmp_dir:
-        junit_path = Path(tmp_dir) / "report.xml"
-        cmd = build_test_command(config, root, junit_xml_path=junit_path)
-        sub_env = _prepare_host_sub_env(root, config)
+    agent_dir = root / ".agent"
+    agent_existed = agent_dir.exists()
+    junit_dir = agent_dir / "sandbox" / "tmp" / f"host_{uuid.uuid4().hex[:10]}"
+    junit_dir.mkdir(parents=True, exist_ok=True)
+    junit_path = junit_dir / "report.xml"
+    cmd = build_test_command(config, root, junit_xml_path=junit_path)
+    sub_env = _prepare_host_sub_env(root, config)
+    try:
         return _execute_test_subprocess(
             cmd,
             root=root,
@@ -587,3 +591,11 @@ def run_tests(
             config=config,
             sub_env=sub_env,
         )
+    finally:
+        shutil.rmtree(junit_dir, ignore_errors=True)
+        if not agent_existed and agent_dir.exists():
+            for empty_dir in (agent_dir / "sandbox" / "tmp", agent_dir / "sandbox", agent_dir):
+                try:
+                    empty_dir.rmdir()
+                except OSError:
+                    pass

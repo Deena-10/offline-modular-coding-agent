@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import shutil
-import tempfile
 import time
 from collections import Counter
 from datetime import datetime, timezone
@@ -17,6 +15,7 @@ from rich.table import Table
 from localcode.config import LocalCodeConfig
 from localcode.graph.workflow import run_module
 from localcode.llm.client import OllamaClient
+from localcode.test_guard import cleanup_stale_workspaces, safe_make_workspace, safe_rmtree
 from localcode.workspace import init_project, parse_module_spec
 
 BENCHMARK_DIR = Path(__file__).resolve().parent
@@ -76,7 +75,7 @@ def _run_suite(
     for spec_path in spec_paths:
         spec = parse_module_spec(spec_path)
         console.print(f"[bold][{suite_name}] Running {spec.module_id}[/bold]...")
-        scratch = Path(tempfile.mkdtemp(prefix=f"localcode_{spec.module_id}_"))
+        scratch = safe_make_workspace(prefix=f"bench_{spec.module_id}_")
         t0 = time.monotonic()
         try:
             init_project(scratch, add_gitignore=False)
@@ -88,7 +87,7 @@ def _run_suite(
                 run_name=run_id,
             )
         finally:
-            shutil.rmtree(scratch, ignore_errors=True)
+            safe_rmtree(scratch)
 
         elapsed = round(time.monotonic() - t0, 2)
         status = str(final_state["status"])
@@ -143,6 +142,7 @@ def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def main() -> None:
+    cleanup_stale_workspaces(prefixes=("bench_",))
     parser = argparse.ArgumentParser(description="Run localcode benchmark suites.")
     parser.add_argument("--runs", type=int, default=1, help="Number of full benchmark runs to execute.")
     args = parser.parse_args()
