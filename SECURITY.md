@@ -17,18 +17,20 @@ This document describes the security controls implemented in **LocalCode** (espe
    - Both the Rust shell and Python backend refuse drive roots (`C:\`, `D:\`), `C:\Windows`, `Program Files`, `ProgramData`, `AppData`, the user home root itself, and any path inside the `localcode` repository.
    - All backend reads/writes resolve through `resolve_in_jail()`, blocking `..` traversal, out-of-root absolute paths, and escaping symlinks.
 
-3. **Mandatory Docker Sandbox in Desktop Mode**
-   - Desktop mode enforces `sandbox: docker` and refuses to run modules if `sandbox` is `"none"` or if Docker Desktop is not running (with no UI override).
+3. **Mandatory Docker Sandbox & Setup Gate in Desktop Mode**
+   - Desktop mode enforces `sandbox: docker` and refuses to run modules if `sandbox` is `"none"`, Docker Desktop is not running, or the project's Docker sandbox image is not built yet (with no UI override).
    - Generated tests run inside containers with `--network none`, `--memory 2g`, `--cpus 2`, `--pids-limit 256`, `--cap-drop ALL`, `--security-opt no-new-privileges`, read-only `.git` and `.agent` mounts, and only `.agent/sandbox/tmp` writable for JUnit XML output.
 
 4. **Backend Process Containment & Minimal Environment**
    - On Windows, the Tauri host launches the Python backend inside a Win32 **Job Object** configured with `KILL_ON_JOB_CLOSE`, an active process limit (`16`), a per-process memory limit (`1 GiB`), and a total job memory cap (`2 GiB`), so closing or crashing the desktop app terminates the child tree.
    - The backend starts with a cleared environment containing only allowlisted `PATH`, `SystemRoot`, `TEMP`/`TMP` (pointed inside `.test_workspaces\runtime_tmp`), `LOCALCODE_UI_TOKEN`, `LOCALCODE_DESKTOP_MODE`, and `PYTHONUNBUFFERED` — stripping user API keys, cloud credentials, and tokens.
 
-5. **Offline-Only Git Guard & Pre-Run Snapshots**
+5. **Offline-Only Git Guard, Pre-Run Snapshots, & Local Accept Merge**
    - Every git command sets `credential.helper=` (empty), `push.default=nothing`, and `GIT_TERMINAL_PROMPT=0`, strips `GIT_ASKPASS`/`SSH_ASKPASS`, and refuses `push`, `fetch`, `pull`, `remote`, `clone`, `submodule`, `ls-remote`, `credential`, and `send-email`.
    - Agent commits and snapshots operate only on `agent/*` branches and refuse to commit on `main`/`master`.
    - Each module run records a pre-run git snapshot on the `agent/` branch so **Undo Last Run** restores the prior state in one click.
+   - **Accept Changes** shows the full diff, requires explicit confirmation, creates a local `pre-merge-*` safety snapshot tag first, merges locally only (never pushes), and supports one-click **Undo Accepted Merge**.
+   - **Chat Ask Mode** (`POST /api/chat/ask`) is strictly read-only over jailed selected files and `context_map.json`, keeping conversation history only in session memory.
 
 6. **Ollama Exposure Check, Audit Log, & Zero App Network**
    - Startup health checks inspect `OLLAMA_HOST` and warn in red if Ollama is bound to `0.0.0.0`, `*`, or a non-loopback address.

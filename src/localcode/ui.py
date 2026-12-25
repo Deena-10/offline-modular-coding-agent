@@ -21,17 +21,30 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from localcode.audit_log import append_audit_event, read_audit_events
+from localcode.budget import (
+    PRIORITY_FILE_TREE,
+    PRIORITY_MODULE_SPEC,
+    PRIORITY_SIGNATURES,
+    PRIORITY_SYSTEM,
+    PRIORITY_TARGET_FILES,
+    ContextSection,
+    pack_context,
+    prompt_budget_for_ctx,
+)
 from localcode.config import LocalCodeConfig, load_config
 from localcode.git_ops import (
     DirtyWorkingTreeError,
     GitError,
+    accept_agent_branch,
     current_branch,
     get_git_diff,
     get_head_commit,
     is_dirty,
     is_git_repo,
     list_dirty_paths,
+    preview_accept_diff,
     rollback_to_commit,
+    undo_accepted_merge,
 )
 from localcode.graph.workflow import run_module
 from localcode.import_validator import validate_planned_imports
@@ -45,7 +58,15 @@ from localcode.planner import (
     write_approved_plan,
 )
 from localcode.runner import check_dependencies_passing, reset_module, run_all_modules
-from localcode.sandbox import check_docker_daemon, check_non_throwaway_project
+from localcode.sandbox import (
+    SandboxError,
+    build_sandbox_image,
+    check_docker_daemon,
+    check_non_throwaway_project,
+    docker_image_exists,
+    resolve_docker_image,
+)
+from localcode.symbol_indexer import format_signatures_for_prompt, load_context_map
 from localcode.workspace import (
     ModuleSpecError,
     PathJailError,
@@ -58,11 +79,14 @@ from localcode.workspace import (
     parse_module_spec_text,
     resolve_in_jail,
     update_module_status,
+    update_status_meta,
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
 ALLOWED_BIND_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
-AI_DRAFT_WARNING = "AI-drafted spec. Review the examples and acceptance criteria before running."
+AI_DRAFT_WARNING = (
+    "AI-drafted spec with UNVERIFIED examples. Review and fix the examples and acceptance criteria before running."
+)
 _LOCALCODE_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 SPEC_TEMPLATE = """# Module: Example Module
@@ -132,6 +156,35 @@ class ResetRequest(BaseModel):
     module_id: str = Field(min_length=1)
     confirm: bool = False
     project_root: str | None = None
+
+
+class NewProjectRequest(BaseModel):
+    parent_dir: str = Field(min_length=1)
+    name: str = Field(min_length=1, max_length=64)
+    confirmed: bool = False
+
+
+class AskRequest(BaseModel):
+    question: str = Field(min_length=1)
+    files: list[str] = Field(default_factory=list)
+    history: list[dict[str, str]] = Field(default_factory=list)
+    project_root: str | None = None
+
+
+class MergeRequest(BaseModel):
+    confirm: bool = False
+    base_branch: str | None = None
+    project_root: str | None = None
+
+
+class MergeUndoRequest(BaseModel):
+    safety_tag: str = Field(min_length=1)
+    confirm: bool = False
+    base_branch: str | None = None
+    project_root: str | None = None
+
+
+_SAFE_PROJECT_NAME_RE = __import__("re").compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 def _protected_system_dirs() -> list[tuple[str, Path]]:
@@ -537,6 +590,8 @@ def create_app(
         git_ok = is_git_repo(root)
         non_throwaway, nt_reason = check_non_throwaway_project(root)
         docker_ok, docker_detail = check_docker_daemon()
+        image_name = resolve_docker_image(cfg, root)
+        image_ok = docker_ok and docker_image_exists(image_name)
         run_blocked_reason = ""
         if state.desktop_mode:
             if cfg.sandbox != "docker":
@@ -547,6 +602,11 @@ def create_app(
                 run_blocked_reason = (
                     f"Docker sandbox is mandatory in desktop mode, but Docker is not running ({docker_detail})."
                 )
+            elif not image_ok:
+                run_blocked_reason = (
+                    f"Sandbox image '{image_name}' is not built yet. Click 'Build sandbox image' in the Ready? panel."
+                )
+        status_data = load_status(root)
         return {
             "granted": True,
             "desktop_mode": state.desktop_mode,
@@ -554,9 +614,13 @@ def create_app(
             "initialized": (root / ".agent").is_dir(),
             "is_git": git_ok,
             "branch": current_branch(root) if git_ok else "",
+            "base_branch": str(status_data.get("base_branch", "")),
+            "last_merge": status_data.get("last_merge"),
             "dirty": is_dirty(root) if git_ok else False,
             "sandbox": cfg.sandbox,
             "docker_ok": docker_ok,
+            "docker_image": image_name,
+            "docker_image_ok": image_ok,
             "docker_detail": docker_detail,
             "run_blocked_reason": run_blocked_reason,
             "model": cfg.model,
@@ -565,6 +629,84 @@ def create_app(
             "non_throwaway": non_throwaway,
             "non_throwaway_reason": nt_reason,
             "spec_template": SPEC_TEMPLATE,
+        }
+
+    @fastapi_app.post("/api/project/new")
+    def create_new_project(req: NewProjectRequest) -> dict[str, Any]:
+        import subprocess
+
+        if not req.confirmed:
+            raise HTTPException(
+                status_code=400,
+                detail="Explicit user confirmation is required before creating a new project folder.",
+            )
+        parent = validate_safe_project_folder(req.parent_dir)
+        proj_name = req.name.strip()
+        if not _SAFE_PROJECT_NAME_RE.match(proj_name) or proj_name in {".", ".."}:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid project folder name (use letters, digits, '-', '_', or '.').",
+            )
+        new_proj = (parent / proj_name).resolve()
+        if new_proj.parent != parent:
+            raise HTTPException(status_code=400, detail="Project path escaped parent directory.")
+        if new_proj.exists():
+            raise HTTPException(status_code=409, detail=f"Folder already exists: {new_proj}")
+
+        with state.lock:
+            if state.job.running:
+                raise HTTPException(status_code=409, detail="Stop the running job before creating a new project.")
+
+        new_proj.mkdir(parents=False, exist_ok=False)
+        (new_proj / "src").mkdir()
+        (new_proj / "tests").mkdir()
+        (new_proj / "requirements.txt").write_text("# Project Python dependencies\n", encoding="utf-8")
+        init_project(new_proj, add_gitignore=True, default_sandbox="docker")
+
+        # Initialize local-only git repository
+        subprocess.run(["git", "init"], cwd=str(new_proj), check=True, capture_output=True)
+        for cfg_k, cfg_v in (("user.name", "LocalCode User"), ("user.email", "localcode@local")):
+            chk = subprocess.run(["git", "config", "--get", cfg_k], cwd=str(new_proj), capture_output=True)
+            if chk.returncode != 0:
+                subprocess.run(["git", "config", cfg_k, cfg_v], cwd=str(new_proj), check=True, capture_output=True)
+        subprocess.run(["git", "add", "-A"], cwd=str(new_proj), check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "credential.helper=", "-c", "push.default=nothing", "commit", "-m", "init project"],
+            cwd=str(new_proj),
+            check=True,
+            capture_output=True,
+        )
+
+        with state.lock:
+            state.granted_root = new_proj
+            state.job = JobSnapshot()
+        append_audit_event(new_proj, "project_create", folder=str(new_proj))
+        append_audit_event(new_proj, "grant", folder=str(new_proj), desktop_mode=state.desktop_mode)
+        return get_project()
+
+    @fastapi_app.post("/api/sandbox/build")
+    def build_sandbox_endpoint() -> dict[str, Any]:
+        root = state.require_root()
+        cfg = load_config(root)
+        with state.lock:
+            if state.job.running:
+                raise HTTPException(status_code=409, detail="Cannot build sandbox image while a job is running.")
+        try:
+            res = build_sandbox_image(root, cfg)
+        except SandboxError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        append_audit_event(
+            root,
+            "command_run",
+            action="sandbox_build",
+            image=res.image_name,
+            requirements_hash=res.requirements_hash,
+        )
+        return {
+            "built": True,
+            "image_name": res.image_name,
+            "requirements_hash": res.requirements_hash,
+            "health": get_health(probe=False),
         }
 
     @fastapi_app.post("/api/grant")
@@ -664,12 +806,46 @@ def create_app(
         ollama_exposed = any(
             i.name == "OLLAMA_HOST (localhost only)" and i.status == "FAIL" for i in items
         )
+        fix_map = {
+            "Ollama server": "Start Ollama locally (`ollama serve`) so 127.0.0.1:11434 is reachable.",
+            "Model installed": f"Pull the model once locally: `ollama pull {cfg.model}`.",
+            "OLLAMA_HOST (localhost only)": "Set `OLLAMA_HOST=127.0.0.1:11434` and restart Ollama.",
+            "Docker daemon": "Start Docker Desktop so isolated test containers can run.",
+            "Docker sandbox image": "Click 'Build sandbox image' in the Ready? panel (or run `localcode sandbox build`).",
+            "GPU allocation (/api/ps)": "Run Live Probe or close GPU-heavy apps if VRAM is split below 70%.",
+        }
+        enriched_checks: list[dict[str, Any]] = []
+        missing_requirements: list[str] = []
+        for i in items:
+            fix = "" if i.status == "PASS" else fix_map.get(i.name, i.detail)
+            enriched_checks.append(
+                {"name": i.name, "status": i.status, "detail": i.detail, "fix": fix}
+            )
+
+        required_names = {
+            "Ollama server",
+            "Model installed",
+            "OLLAMA_HOST (localhost only)",
+            "Docker daemon",
+            "Docker sandbox image",
+        }
+        if root is None:
+            missing_requirements.append("Open or create a project folder first.")
+        else:
+            if state.desktop_mode and cfg.sandbox != "docker":
+                missing_requirements.append("Set `sandbox: docker` in `.agent/config.yaml`.")
+            for i in items:
+                if i.name in required_names and i.status != "PASS":
+                    missing_requirements.append(f"{i.name}: {fix_map.get(i.name, i.detail)}")
+
         return {
             "all_ok": all_ok,
+            "ready_for_run": len(missing_requirements) == 0,
+            "missing_requirements": missing_requirements,
             "gpu_percent": gpu_pct,
             "sandbox": cfg.sandbox,
             "ollama_exposed": ollama_exposed,
-            "checks": [{"name": i.name, "status": i.status, "detail": i.detail} for i in items],
+            "checks": enriched_checks,
         }
 
     @fastapi_app.get("/api/modules")
@@ -763,6 +939,78 @@ def create_app(
         append_audit_event(root, "file_delete", path=rel, mode="spec_delete")
         return {"deleted": safe_id}
 
+    @fastapi_app.post("/api/chat/ask")
+    def ask_project_endpoint(req: AskRequest) -> dict[str, Any]:
+        """Strictly read-only Q&A answered by the local model from context_map.json and selected files."""
+        root = state.require_root(req.project_root)
+        cfg = load_config(root)
+
+        ctx_map = load_context_map(root)
+        sigs_text = format_signatures_for_prompt(ctx_map) if ctx_map else "(no symbols indexed yet)"
+
+        file_snippets: list[str] = []
+        included_files: list[str] = []
+        for raw_rel in req.files[:8]:
+            rel_clean = raw_rel.strip()
+            if not rel_clean:
+                continue
+            try:
+                resolved = resolve_in_jail(root, rel_clean)
+            except PathJailError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if resolved.is_file():
+                rel_posix = resolved.relative_to(root).as_posix()
+                included_files.append(rel_posix)
+                file_snippets.append(
+                    f"### {rel_posix}\n```\n{resolved.read_text(encoding='utf-8', errors='replace')[:8000]}\n```"
+                )
+
+        system_prompt = (
+            "You are a read-only local coding assistant answering questions about the user's project. "
+            "Use ONLY the provided context map signatures and selected file excerpts. "
+            "Never modify files, run commands, or fabricate files not shown."
+        )
+        sections = [
+            ContextSection(priority=PRIORITY_SYSTEM, name="SYSTEM", content=system_prompt, trimmable=False),
+            ContextSection(priority=PRIORITY_MODULE_SPEC, name="QUESTION", content=req.question.strip(), trimmable=False),
+            ContextSection(
+                priority=PRIORITY_TARGET_FILES,
+                name="SELECTED_FILES",
+                content="\n\n".join(file_snippets) or "(none selected)",
+            ),
+            ContextSection(priority=PRIORITY_SIGNATURES, name="CONTEXT_MAP", content=sigs_text),
+            ContextSection(priority=PRIORITY_FILE_TREE, name="PROJECT", content=f"project_root={root.name}"),
+        ]
+        packed_ctx = pack_context(sections, max_tokens=prompt_budget_for_ctx(cfg.num_ctx))
+        packed = packed_ctx.text
+        total_tokens = packed_ctx.total_tokens
+
+        messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+        for turn in req.history[-6:]:
+            role = str(turn.get("role", "")).strip()
+            content = str(turn.get("content", "")).strip()
+            if role in {"user", "assistant"} and content:
+                messages.append({"role": role, "content": content[:2000]})
+        messages.append({"role": "user", "content": packed})
+
+        try:
+            with state.open_client(cfg) as client:
+                answer = client.chat(
+                    messages,
+                    temperature=0.2,
+                    num_ctx=cfg.num_ctx,
+                    num_predict=min(cfg.num_predict_coder, 768),
+                )
+        except OllamaError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        return {
+            "answer": answer,
+            "files_used": included_files,
+            "prompt_tokens": total_tokens,
+            "read_only": True,
+        }
+
     @fastapi_app.post("/api/plan")
     def draft_plan(req: PlanDraftRequest) -> dict[str, Any]:
         root = state.require_root(req.project_root)
@@ -844,6 +1092,12 @@ def create_app(
                 raise HTTPException(
                     status_code=503,
                     detail=f"Docker sandbox is mandatory in desktop mode, but Docker daemon is not running: {docker_detail}",
+                )
+            image_name = resolve_docker_image(cfg, root)
+            if not docker_image_exists(image_name):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Docker sandbox image '{image_name}' is not built yet. Click 'Build sandbox image' in Ready? panel.",
                 )
 
         if not (root / ".agent").is_dir():
@@ -1074,6 +1328,64 @@ def create_app(
             "reset_modules": res.reset_modules,
             "dirty_paths": res.dirty_paths,
         }
+
+    @fastapi_app.get("/api/merge/preview")
+    def merge_preview_endpoint(base_branch: str | None = None) -> dict[str, Any]:
+        root = state.require_root()
+        with state.lock:
+            if state.job.running:
+                raise HTTPException(status_code=409, detail="Stop running job before reviewing merge.")
+        try:
+            preview = preview_accept_diff(root, target_branch=base_branch)
+        except GitError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        statuses = load_status(root).get("modules", {})
+        has_passing = any(
+            isinstance(v, dict) and v.get("status") == "passing" for v in statuses.values()
+        )
+        return {**preview, "has_passing": has_passing}
+
+    @fastapi_app.post("/api/merge")
+    def accept_merge_endpoint(req: MergeRequest) -> dict[str, Any]:
+        root = state.require_root(req.project_root)
+        if not req.confirm:
+            raise HTTPException(
+                status_code=400,
+                detail="Explicit user confirmation is required before merging the agent/ branch.",
+            )
+        with state.lock:
+            if state.job.running:
+                raise HTTPException(status_code=409, detail="Cannot merge while a job is running.")
+        statuses = load_status(root).get("modules", {})
+        if not any(isinstance(v, dict) and v.get("status") == "passing" for v in statuses.values()):
+            raise HTTPException(
+                status_code=400,
+                detail="At least one module run must be passing before accepting changes.",
+            )
+        try:
+            res = accept_agent_branch(root, target_branch=req.base_branch)
+        except (DirtyWorkingTreeError, GitError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        update_status_meta(root, last_merge=res)
+        return res
+
+    @fastapi_app.post("/api/merge/undo")
+    def undo_merge_endpoint(req: MergeUndoRequest) -> dict[str, Any]:
+        root = state.require_root(req.project_root)
+        if not req.confirm:
+            raise HTTPException(
+                status_code=400,
+                detail="Explicit user confirmation is required to undo an accepted merge.",
+            )
+        with state.lock:
+            if state.job.running:
+                raise HTTPException(status_code=409, detail="Cannot undo merge while a job is running.")
+        try:
+            res = undo_accepted_merge(root, req.safety_tag, base_branch=req.base_branch)
+        except GitError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        update_status_meta(root, last_merge=None)
+        return res
 
     @fastapi_app.get("/api/audit")
     def get_audit(limit: int = Query(default=200, ge=1, le=1000)) -> dict[str, Any]:

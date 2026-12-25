@@ -6,7 +6,9 @@ import os
 import re
 import subprocess
 from collections.abc import Callable, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from localcode.audit_log import append_audit_event
 
@@ -133,9 +135,14 @@ def get_git_diff(project_root: Path) -> str:
 
 
 def current_branch(project_root: Path) -> str:
-    """Return the current branch name."""
-    res = _run_git(project_root, ["rev-parse", "--abbrev-ref", "HEAD"])
-    return res.stdout.strip()
+    """Return the current branch name (including unborn HEAD branches)."""
+    res = _run_git(project_root, ["rev-parse", "--abbrev-ref", "HEAD"], check=False)
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip()
+    sym = _run_git(project_root, ["symbolic-ref", "--short", "HEAD"], check=False)
+    if sym.returncode == 0 and sym.stdout.strip():
+        return sym.stdout.strip()
+    raise GitError(res.stderr.strip() or sym.stderr.strip() or "Unable to determine current branch.")
 
 
 def get_head_commit(project_root: Path) -> str:
@@ -186,6 +193,12 @@ def ensure_run_branch(
             raise DirtyWorkingTreeError(f"{reason} Commit/stash changes or confirm to proceed.")
 
     branch = _normalize_run_branch(run_name)
+    cur = current_branch(project_root)
+    if cur and not cur.startswith("agent/") and (project_root.resolve() / ".agent").is_dir():
+        from localcode.workspace import update_status_meta
+
+        update_status_meta(project_root, base_branch=cur)
+
     exists = _run_git(
         project_root,
         ["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
@@ -283,3 +296,143 @@ def rollback_to_commit(
         # -fd removes untracked non-ignored files without touching .gitignore'd .agent/
         _run_git(project_root, ["clean", "-fd"])
     return get_head_commit(project_root)
+
+
+def _branch_exists(project_root: Path, name: str) -> bool:
+    res = _run_git(
+        project_root,
+        ["show-ref", "--verify", "--quiet", f"refs/heads/{name}"],
+        check=False,
+    )
+    return res.returncode == 0
+
+
+def _resolve_base_branch(project_root: Path, target_branch: str | None = None) -> str:
+    if target_branch and target_branch.strip():
+        candidate = target_branch.strip()
+        if candidate.startswith("agent/"):
+            raise GitError(f"Target merge branch must not be an agent/ branch ({candidate!r}).")
+        if not _branch_exists(project_root, candidate):
+            raise GitError(f"Base branch {candidate!r} does not exist locally.")
+        return candidate
+
+    from localcode.workspace import load_status
+
+    recorded = str(load_status(project_root).get("base_branch", "")).strip()
+    if recorded and not recorded.startswith("agent/") and _branch_exists(project_root, recorded):
+        return recorded
+
+    for fallback in ("main", "master"):
+        if _branch_exists(project_root, fallback):
+            return fallback
+
+    raise GitError("Unable to determine local base branch (expected main/master or recorded base_branch).")
+
+
+def preview_accept_diff(
+    project_root: Path,
+    *,
+    target_branch: str | None = None,
+) -> dict[str, Any]:
+    """Return full local diff and commits from base_branch..agent_branch before merging."""
+    root = project_root.resolve()
+    if not is_git_repo(root):
+        raise GitError(f"Not a git repository: {root}")
+    agent_branch = _require_agent_branch(root, "merge preview")
+    base = _resolve_base_branch(root, target_branch)
+    dirty = list_dirty_paths(root)
+    diff_res = _run_git(root, ["diff", "--no-color", f"{base}..{agent_branch}"], check=False)
+    log_res = _run_git(root, ["log", "--oneline", f"{base}..{agent_branch}"], check=False)
+    commits = [ln.strip() for ln in log_res.stdout.splitlines() if ln.strip()]
+    return {
+        "agent_branch": agent_branch,
+        "base_branch": base,
+        "dirty_paths": dirty,
+        "commits": commits,
+        "diff": diff_res.stdout,
+    }
+
+
+def accept_agent_branch(
+    project_root: Path,
+    *,
+    target_branch: str | None = None,
+) -> dict[str, Any]:
+    """Create a local safety tag on base_branch and merge agent/ branch locally (never pushes)."""
+    root = project_root.resolve()
+    if not is_git_repo(root):
+        raise GitError(f"Not a git repository: {root}")
+    agent_branch = _require_agent_branch(root, "accept merge")
+    dirty = list_dirty_paths(root)
+    if dirty:
+        raise DirtyWorkingTreeError(
+            "Working tree has uncommitted changes; commit or undo them before accepting changes."
+        )
+    base = _resolve_base_branch(root, target_branch)
+    base_commit = resolve_commit(root, f"refs/heads/{base}")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    tag_name = f"pre-merge-{base.replace('/', '_')}-{stamp}"
+    suffix = 1
+    while _run_git(root, ["rev-parse", "--verify", "--quiet", f"refs/tags/{tag_name}"], check=False).returncode == 0:
+        suffix += 1
+        tag_name = f"pre-merge-{base.replace('/', '_')}-{stamp}-{suffix}"
+
+    _run_git(root, ["tag", tag_name, base_commit])
+    _run_git(root, ["checkout", base])
+    try:
+        _run_git(
+            root,
+            ["merge", "--no-ff", agent_branch, "-m", f"localcode: accept {agent_branch} into {base}"],
+        )
+    except GitError:
+        _run_git(root, ["merge", "--abort"], check=False)
+        _run_git(root, ["checkout", agent_branch], check=False)
+        raise
+
+    merged_commit = get_head_commit(root)
+    undo_command = f"git checkout {base} && git reset --hard {tag_name}"
+    append_audit_event(
+        root,
+        "merge",
+        agent_branch=agent_branch,
+        base_branch=base,
+        safety_tag=tag_name,
+        pre_merge_commit=base_commit,
+        merged_commit=merged_commit,
+    )
+    return {
+        "agent_branch": agent_branch,
+        "base_branch": base,
+        "safety_tag": tag_name,
+        "pre_merge_commit": base_commit,
+        "merged_commit": merged_commit,
+        "undo_command": undo_command,
+    }
+
+
+def undo_accepted_merge(project_root: Path, safety_tag: str, *, base_branch: str | None = None) -> dict[str, Any]:
+    """Restore base_branch back to its pre-merge safety tag (local only)."""
+    root = project_root.resolve()
+    tag = safety_tag.strip()
+    if not tag.startswith("pre-merge-") or not _BRANCH_SAFE_RE.match(tag):
+        raise GitError(f"Invalid pre-merge safety tag: {safety_tag!r}")
+    if _run_git(root, ["rev-parse", "--verify", "--quiet", f"refs/tags/{tag}"], check=False).returncode != 0:
+        raise GitError(f"Safety tag {tag!r} not found.")
+
+    base = _resolve_base_branch(root, base_branch)
+    _run_git(root, ["checkout", base])
+    _run_git(root, ["reset", "--hard", tag])
+    restored = get_head_commit(root)
+    append_audit_event(
+        root,
+        "rollback",
+        mode="undo_merge",
+        base_branch=base,
+        safety_tag=tag,
+        restored_commit=restored,
+    )
+    return {
+        "base_branch": base,
+        "safety_tag": tag,
+        "restored_commit": restored,
+    }

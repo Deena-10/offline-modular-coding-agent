@@ -566,6 +566,22 @@ def update_module_status(
     return status_path
 
 
+def update_status_meta(project_root: Path, **fields: Any) -> Path:
+    """Atomically update top-level metadata fields (e.g., base_branch, last_merge) in .agent/status.json."""
+    status_path = resolve_in_jail(project_root, ".agent/status.json")
+    data = load_status(project_root)
+    for key, val in fields.items():
+        if val is None:
+            data.pop(key, None)
+        else:
+            data[key] = val
+    status_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = status_path.with_name(f"{status_path.name}.tmp.{os.getpid()}")
+    tmp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, status_path)
+    return status_path
+
+
 def _module_sort_key(path: Path) -> tuple[int, int, str]:
     match = re.match(r"^(\d+)[_-]?(.*)$", path.stem)
     if match:

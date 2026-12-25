@@ -307,6 +307,18 @@
     </div>
   </header>
 
+  <div id="welcome-card" class="desktop-banner open" style="background:var(--panel-alt); border-color:var(--accent); align-items:flex-start;">
+    <div style="line-height:1.45;">
+      <strong>Welcome to LocalCode (Offline Coding Agent):</strong><br/>
+      1. Can do: generate, test (inside offline Docker), and locally branch/merge code inside one folder you grant.<br/>
+      2. Cannot do: push to remotes, access the internet, or protect against arbitrary actions if Docker sandbox is turned off.<br/>
+      3. Folder grants live only in memory for this session and are revoked when you click Revoke or close the window.<br/>
+      4. Data stays in your granted project's <code>.agent/</code> folder (specs, logs, audit trail) and <code>.test_workspaces\runtime_tmp</code>.<br/>
+      5. Start by clicking <strong>Pick Folder...</strong> or <strong>New Project...</strong>, then check the <strong>Ready?</strong> panel.
+    </div>
+    <button class="small primary" onclick="dismissWelcome()">Got it</button>
+  </div>
+
   <div id="desktop-grant-banner" class="desktop-banner warn">
     <span><strong>No project folder granted.</strong> Pick a folder to authorize access for this session only.</span>
     <button class="small primary" onclick="pickDesktopFolder()">Pick Folder...</button>
@@ -340,6 +352,36 @@
     </div>
   </div>
 
+  <div id="new-project-modal" class="modal-backdrop">
+    <div class="modal">
+      <div style="font-size:15px; font-weight:700;">Create New Project</div>
+      <div class="muted">Parent folder:</div>
+      <pre id="new-proj-parent" style="max-height:60px;"></pre>
+      <div class="muted">New folder name:</div>
+      <input id="new-proj-name" placeholder="my_project" />
+      <div class="alert warn">Creates folder with local <code>git init</code>, <code>.agent/</code> (<code>sandbox: docker</code>), <code>requirements.txt</code>, <code>src/</code>, and <code>tests/</code>, and grants this session access.</div>
+      <div id="new-proj-err" class="alert err" style="display:none;"></div>
+      <div class="row" style="justify-content:flex-end;">
+        <button onclick="closeNewProjectModal()">Cancel</button>
+        <button class="primary" onclick="confirmCreateNewProject()">Create &amp; Open</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="merge-modal" class="modal-backdrop">
+    <div class="modal" style="max-width:720px;">
+      <div style="font-size:15px; font-weight:700;">Accept Changes (Local Merge Only)</div>
+      <div id="merge-preview-meta" class="muted"></div>
+      <pre id="merge-preview-diff" style="max-height:320px;"></pre>
+      <div class="alert warn">Creates a local <code>pre-merge-*</code> safety snapshot tag before merging into the base branch. Never pushes to remotes.</div>
+      <div id="merge-modal-err" class="alert err" style="display:none;"></div>
+      <div class="row" style="justify-content:flex-end;">
+        <button onclick="closeMergeModal()">Cancel</button>
+        <button class="primary" onclick="confirmAcceptMerge()">Confirm Local Merge</button>
+      </div>
+    </div>
+  </div>
+
   <div class="workspace">
     <aside>
       <div>
@@ -347,14 +389,16 @@
           <span>Project</span>
           <button id="btn-browse" class="small" onclick="toggleBrowser()">Browse</button>
         </div>
-        <div id="browser-project-picker" class="row">
-          <input id="project-path-input" placeholder="Path to project folder..." />
+        <div id="browser-project-picker" class="row" style="flex-wrap:wrap;">
+          <input id="project-path-input" placeholder="Path to project folder..." style="flex:1;" />
           <button class="small primary" onclick="selectProject()">Open</button>
+          <button class="small" onclick="openNewProjectPrompt()">New Project...</button>
         </div>
         <div id="desktop-project-picker" class="row" style="display:none; flex-direction:column; align-items:stretch;">
           <input id="desktop-granted-path" readonly placeholder="No folder granted" />
           <div class="row" style="margin-top:6px;">
-            <button class="small primary" style="flex:1;" onclick="pickDesktopFolder()">Pick Folder...</button>
+            <button class="small primary" style="flex:1;" onclick="pickDesktopFolder()">Open...</button>
+            <button class="small" style="flex:1;" onclick="openNewProjectPrompt()">New Project...</button>
             <button id="btn-sidebar-revoke" class="small danger" style="display:none;" onclick="revokeFolderGrant()">Revoke</button>
           </div>
         </div>
@@ -371,17 +415,19 @@
 
       <div>
         <div class="section-title">
-          <span>Health</span>
+          <span>Ready? Setup Check</span>
           <button class="small" onclick="loadHealth(true)">Live Probe</button>
         </div>
+        <div id="ready-summary" class="alert warn" style="margin-bottom:6px; font-size:11px;">Checking environment...</div>
         <div id="health-list"></div>
+        <button id="btn-build-sandbox" class="small primary" style="width:100%; margin-top:6px;" onclick="buildSandboxImage()">Build sandbox image</button>
       </div>
     </aside>
 
     <main>
       <div class="tabs">
         <button class="tab-btn active" data-tab="spec" onclick="switchTab('spec')">Spec Editor</button>
-        <button class="tab-btn" data-tab="plan" onclick="switchTab('plan')">Chat / Plan (AI Draft)</button>
+        <button class="tab-btn" data-tab="plan" onclick="switchTab('plan')">Chat (Plan / Ask)</button>
         <button class="tab-btn" data-tab="run" onclick="switchTab('run')">Run</button>
         <button class="tab-btn" data-tab="results" onclick="switchTab('results')">Results</button>
       </div>
@@ -424,24 +470,48 @@
         </div>
       </section>
 
-      <!-- SECONDARY TAB: CHAT / PLAN -->
+      <!-- SECONDARY TAB: CHAT (PLAN + ASK MODES) -->
       <section id="tab-plan" class="tab-pane">
-        <div class="card">
-          <div class="section-title">
-            <span>Draft with AI, then edit in Spec Editor</span>
-            <label class="row muted" style="font-weight:normal;">
-              <input type="checkbox" id="plan-yes-dirty" style="width:auto;" /> Allow dirty git tree
-            </label>
-          </div>
-          <textarea id="plan-feature-input" rows="3" placeholder="Describe the feature request to split into draft modules..."></textarea>
-          <div class="row">
-            <button id="btn-draft-plan" class="primary" onclick="draftPlan()">Draft Plan</button>
-            <button onclick="validatePlanDraft()">Validate Cards</button>
-            <button class="primary" onclick="approvePlanDraft()">Approve &amp; Save to .agent/modules/</button>
-          </div>
-          <div id="plan-status"></div>
+        <div class="row" style="gap:8px;">
+          <button id="mode-plan-btn" class="primary small" onclick="setChatMode('plan')">Plan Mode (AI Draft)</button>
+          <button id="mode-ask-btn" class="small" onclick="setChatMode('ask')">Ask Mode (Read-Only Q&amp;A)</button>
         </div>
-        <div id="plan-cards" style="display:flex; flex-direction:column; gap:12px;"></div>
+        <div id="chat-plan-pane" style="display:flex; flex-direction:column; gap:12px;">
+          <div class="card">
+            <div class="section-title">
+              <span>Plan: Draft with AI, review UNVERIFIED examples, then edit in Spec Editor</span>
+              <label class="row muted" style="font-weight:normal;">
+                <input type="checkbox" id="plan-yes-dirty" style="width:auto;" /> Allow dirty git tree
+              </label>
+            </div>
+            <textarea id="plan-feature-input" rows="3" placeholder="Describe the feature request to split into draft modules..."></textarea>
+            <div class="row">
+              <button id="btn-draft-plan" class="primary" onclick="draftPlan()">Draft Plan</button>
+              <button onclick="validatePlanDraft()">Validate Cards</button>
+              <button class="primary" onclick="approvePlanDraft()">Approve &amp; Save to .agent/modules/</button>
+            </div>
+            <div id="plan-status"></div>
+          </div>
+          <div id="plan-cards" style="display:flex; flex-direction:column; gap:12px;"></div>
+        </div>
+        <div id="chat-ask-pane" style="display:none; flex-direction:column; gap:12px;">
+          <div class="card">
+            <div class="section-title">
+              <span>Ask: Read-Only Project Q&amp;A (session memory only, never modifies files)</span>
+              <button class="small" onclick="clearAskHistory()">Clear History</button>
+            </div>
+            <div class="muted" style="font-size:11px;">Select files to include (alongside context_map.json):</div>
+            <div id="ask-file-checks" class="card-grid" style="max-height:90px; overflow-y:auto;"></div>
+            <textarea id="ask-question-input" rows="2" placeholder="Ask a question about this project..."></textarea>
+            <div class="row">
+              <button id="btn-ask-send" class="primary" onclick="sendAskQuestion()">Ask Local Model</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="section-title"><span>Session Q&amp;A Transcript</span></div>
+            <pre id="ask-transcript">(no questions asked yet)</pre>
+          </div>
+        </div>
       </section>
 
       <!-- RUN TAB -->
@@ -486,7 +556,14 @@
               <pre id="result-file-content"></pre>
             </div>
             <div class="card">
-              <div class="section-title"><span>Git Diff</span></div>
+              <div class="section-title">
+                <span>Git Diff &amp; Accept Changes</span>
+                <div class="row">
+                  <button id="btn-accept-merge" class="primary small" onclick="openAcceptMergeModal()">Accept Changes (Merge Local)</button>
+                  <button id="btn-undo-merge" class="danger small" style="display:none;" onclick="undoAcceptedMerge()">Undo Accepted Merge</button>
+                </div>
+              </div>
+              <div id="merge-result-note" class="alert ok" style="display:none;"></div>
               <pre id="result-git-diff"></pre>
             </div>
             <div class="card">
@@ -513,14 +590,31 @@
   <script>
     const state = {
       project: null,
+      health: null,
       modules: [],
       selectedModuleId: null,
       draftModules: [],
+      askHistory: [],
       logs: [],
       pendingGrantPath: null,
+      pendingNewParent: null,
       validateTimer: null,
       pollTimer: null,
     };
+
+    function dismissWelcome() {
+      const el = document.getElementById("welcome-card");
+      if (el) el.classList.remove("open");
+    }
+
+    function setChatMode(mode) {
+      const isPlan = mode === "plan";
+      document.getElementById("chat-plan-pane").style.display = isPlan ? "flex" : "none";
+      document.getElementById("chat-ask-pane").style.display = isPlan ? "none" : "flex";
+      document.getElementById("mode-plan-btn").classList.toggle("primary", isPlan);
+      document.getElementById("mode-ask-btn").classList.toggle("primary", !isPlan);
+      if (!isPlan) refreshAskFileCheckboxes();
+    }
 
     function getTauriInvoke() {
       if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === "function") {
@@ -625,14 +719,80 @@
 
     function updateRunButtonsLock() {
       const p = state.project;
+      const h = state.health;
       const runOne = document.getElementById("btn-run-one");
       const runAll = document.getElementById("btn-run-all");
       if (!runOne || !runAll) return;
+      const notReady = h ? !h.ready_for_run : false;
       const blocked = Boolean(
-        p && p.desktop_mode && (!p.granted || p.sandbox !== "docker" || !p.docker_ok)
+        (p && p.desktop_mode && (!p.granted || p.sandbox !== "docker" || !p.docker_ok || !p.docker_image_ok)) ||
+        (p && p.desktop_mode && notReady)
       );
       runOne.disabled = blocked;
       runAll.disabled = blocked;
+    }
+
+    async function openNewProjectPrompt() {
+      const dialogOpen = window.__TAURI__ && window.__TAURI__.dialog && window.__TAURI__.dialog.open;
+      const invokeFn = getTauriInvoke();
+      let parentPath = "";
+      if (dialogOpen && invokeFn) {
+        const picked = await dialogOpen({ directory: true, multiple: false, title: "Select Parent Folder for New Project" });
+        if (!picked || typeof picked !== "string") return;
+        try {
+          parentPath = await invokeFn("validate_selected_folder", { path: picked });
+        } catch (err) {
+          alert(String(err));
+          return;
+        }
+      } else {
+        parentPath = prompt("Enter allowed parent folder path (e.g. D:\\Projects):", document.getElementById("project-path-input").value || "") || "";
+        if (!parentPath.trim()) return;
+      }
+      state.pendingNewParent = parentPath;
+      document.getElementById("new-proj-parent").textContent = parentPath;
+      document.getElementById("new-proj-name").value = "";
+      document.getElementById("new-proj-err").style.display = "none";
+      document.getElementById("new-project-modal").classList.add("open");
+    }
+
+    function closeNewProjectModal() {
+      state.pendingNewParent = null;
+      document.getElementById("new-project-modal").classList.remove("open");
+    }
+
+    async function confirmCreateNewProject() {
+      const errEl = document.getElementById("new-proj-err");
+      errEl.style.display = "none";
+      const name = document.getElementById("new-proj-name").value.trim();
+      try {
+        await api("/api/project/new", {
+          method: "POST",
+          body: JSON.stringify({ parent_dir: state.pendingNewParent, name, confirmed: true }),
+        });
+        closeNewProjectModal();
+        state.selectedModuleId = null;
+        state.askHistory = [];
+        await refreshAll();
+      } catch (err) {
+        errEl.style.display = "block";
+        errEl.textContent = err.message;
+      }
+    }
+
+    async function buildSandboxImage() {
+      const btn = document.getElementById("btn-build-sandbox");
+      btn.disabled = true;
+      btn.textContent = "Building sandbox image...";
+      try {
+        await api("/api/sandbox/build", { method: "POST" });
+        await refreshAll();
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Build sandbox image";
+      }
     }
 
     async function pickDesktopFolder() {
@@ -689,6 +849,8 @@
         state.modules = [];
         state.selectedModuleId = null;
         state.draftModules = [];
+        state.askHistory = [];
+        document.getElementById("ask-transcript").textContent = "(no questions asked yet)";
         document.getElementById("spec-id-input").value = "";
         document.getElementById("spec-editor-text").value = "";
         document.getElementById("spec-validation-status").className = "alert warn";
@@ -758,6 +920,7 @@
 
     async function loadHealth(probe = false) {
       const data = await api(`/api/health?probe=${probe}`);
+      state.health = data;
       const list = document.getElementById("health-list");
       list.innerHTML = "";
       let dockerStatus = "UNKNOWN";
@@ -765,11 +928,22 @@
         const div = document.createElement("div");
         div.className = "health-row";
         const cls = c.status === "PASS" ? "pass" : (c.status === "WARNING" ? "warn" : "fail");
-        div.innerHTML = `<span>${escapeHtml(c.name)}</span><span class="pill ${cls}">${c.status}</span>`;
+        const fixHtml = c.fix ? `<div class="muted" style="font-size:10px; margin-top:2px;">Fix: ${escapeHtml(c.fix)}</div>` : "";
+        div.innerHTML = `<div style="flex:1;"><div>${escapeHtml(c.name)}</div>${fixHtml}</div><span class="pill ${cls}">${c.status}</span>`;
         div.title = c.detail;
         list.appendChild(div);
         if (c.name === "Docker daemon") dockerStatus = c.status;
       });
+      const readyBox = document.getElementById("ready-summary");
+      if (readyBox) {
+        if (data.ready_for_run) {
+          readyBox.className = "alert ok";
+          readyBox.textContent = "Ready to run (Ollama, model, Docker, and sandbox image all green).";
+        } else {
+          readyBox.className = "alert err";
+          readyBox.textContent = (data.missing_requirements || []).join(" | ") || "Setup incomplete.";
+        }
+      }
       const gpuPill = document.getElementById("hdr-gpu");
       gpuPill.textContent = data.gpu_percent !== null ? `GPU: ${data.gpu_percent.toFixed(1)}%` : "GPU: idle";
       gpuPill.className = "pill " + (data.gpu_percent >= 70 ? "pass" : (data.gpu_percent !== null ? "warn" : ""));
@@ -1008,7 +1182,7 @@
         div.dataset.draftIdx = idx;
         const filesTxt = (mod.files || []).map((f) => `${f.action}: ${f.path}`).join("\n");
         div.innerHTML = `
-          <div class="alert warn"><strong>AI-drafted spec. Review the examples and acceptance criteria before running.</strong></div>
+          <div class="alert warn"><strong>AI-drafted spec with UNVERIFIED examples. Review and fix the examples and acceptance criteria before running.</strong></div>
           <div class="row">
             <input class="d-id" value="${escapeAttr(mod.id)}" placeholder="Module ID" />
             <input class="d-name" value="${escapeAttr(mod.name)}" placeholder="Title" />
@@ -1202,6 +1376,9 @@
           ? evs.slice().reverse().map((e) => JSON.stringify(e)).join("\n")
           : "(no activity logged yet)";
       }
+      const lm = state.project && state.project.last_merge;
+      const undoMergeBtn = document.getElementById("btn-undo-merge");
+      if (undoMergeBtn) undoMergeBtn.style.display = lm && lm.safety_tag ? "inline-block" : "none";
     }
 
     function showSelectedLog() {
@@ -1216,6 +1393,105 @@
     }
     function escapeAttr(s) {
       return escapeHtml(s).replace(/"/g, "&quot;");
+    }
+
+    async function refreshAskFileCheckboxes() {
+      const box = document.getElementById("ask-file-checks");
+      if (!box) return;
+      try {
+        const data = await api("/api/results");
+        const files = data.files || [];
+        box.innerHTML = files.length
+          ? files.map((f) => `<label class="mini-card row" style="gap:4px;"><input type="checkbox" class="ask-file-cb" value="${escapeAttr(f)}" style="width:auto;" /><span>${escapeHtml(f)}</span></label>`).join("")
+          : '<span class="muted">No source/test files yet.</span>';
+      } catch (_e) {
+        box.innerHTML = '<span class="muted">Open a project first.</span>';
+      }
+    }
+
+    function clearAskHistory() {
+      state.askHistory = [];
+      document.getElementById("ask-transcript").textContent = "(no questions asked yet)";
+    }
+
+    async function sendAskQuestion() {
+      const input = document.getElementById("ask-question-input");
+      const q = input.value.trim();
+      if (!q) return;
+      const files = Array.from(document.querySelectorAll(".ask-file-cb:checked")).map((el) => el.value);
+      const btn = document.getElementById("btn-ask-send");
+      btn.disabled = true;
+      try {
+        const res = await api("/api/chat/ask", {
+          method: "POST",
+          body: JSON.stringify({ question: q, files, history: state.askHistory }),
+        });
+        state.askHistory.push({ role: "user", content: q });
+        state.askHistory.push({ role: "assistant", content: res.answer });
+        input.value = "";
+        document.getElementById("ask-transcript").textContent = state.askHistory
+          .map((t) => `[${t.role.toUpperCase()}]\n${t.content}`)
+          .join("\n\n---\n\n");
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function openAcceptMergeModal() {
+      document.getElementById("merge-modal-err").style.display = "none";
+      try {
+        const prev = await api("/api/merge/preview");
+        document.getElementById("merge-preview-meta").textContent =
+          `Merge local ${prev.agent_branch} -> ${prev.base_branch} (${(prev.commits || []).length} commit(s))`;
+        document.getElementById("merge-preview-diff").textContent = prev.diff || "(no diff)";
+        document.getElementById("merge-modal").classList.add("open");
+      } catch (err) {
+        alert(err.message);
+      }
+    }
+
+    function closeMergeModal() {
+      document.getElementById("merge-modal").classList.remove("open");
+    }
+
+    async function confirmAcceptMerge() {
+      const errEl = document.getElementById("merge-modal-err");
+      errEl.style.display = "none";
+      try {
+        const res = await api("/api/merge", {
+          method: "POST",
+          body: JSON.stringify({ confirm: true }),
+        });
+        closeMergeModal();
+        const note = document.getElementById("merge-result-note");
+        note.style.display = "block";
+        note.textContent = `Merged locally into ${res.base_branch} (safety tag: ${res.safety_tag}). Undo: ${res.undo_command}`;
+        await refreshAll();
+        await loadResults();
+      } catch (err) {
+        errEl.style.display = "block";
+        errEl.textContent = err.message;
+      }
+    }
+
+    async function undoAcceptedMerge() {
+      const lm = state.project && state.project.last_merge;
+      const tag = lm && lm.safety_tag;
+      if (!tag) return alert("No accepted merge safety tag recorded.");
+      if (!confirm(`Undo merge on ${lm.base_branch} back to safety tag ${tag}?`)) return;
+      try {
+        await api("/api/merge/undo", {
+          method: "POST",
+          body: JSON.stringify({ safety_tag: tag, base_branch: lm.base_branch, confirm: true }),
+        });
+        document.getElementById("merge-result-note").style.display = "none";
+        await refreshAll();
+        await loadResults();
+      } catch (err) {
+        alert(err.message);
+      }
     }
 
     async function refreshAll() {

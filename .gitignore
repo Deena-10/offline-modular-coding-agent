@@ -1,3 +1,4 @@
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
@@ -8,9 +9,27 @@ dist/
 .venv/
 venv/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .coverage
+htmlcov/
+
+# LocalCode runtime & test isolation
 .agent/
 .test_workspaces/
+
+# Tauri / Rust build outputs
 desktop/src-tauri/target/
 desktop/src-tauri/gen/
 desktop/dist/
+
+# Local docs, benchmark caches, logs & OS/IDE files
+docs/
+*.pdf
+benchmark/phase6_cache.json
+*.log
+*.tmp
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

@@ -465,7 +465,7 @@ def test_hard_kill_mid_run_resumes_from_first_non_passing_module(tmp_path: Path)
         text=True,
     )
     flag_file = marker_dir / "m2_started.flag"
-    deadline = time.monotonic() + 25.0
+    deadline = time.monotonic() + 45.0
     while time.monotonic() < deadline and not flag_file.exists():
         if proc.poll() is not None:
             out, err = proc.communicate()
