@@ -76,6 +76,16 @@ def is_ancestor(project_root: Path, ancestor: str, descendant: str = "HEAD") -> 
     return res.returncode == 0
 
 
+def get_git_diff(project_root: Path) -> str:
+    """Return unified diff of working tree changes (staged + unstaged) inside repo."""
+    if not is_git_repo(project_root):
+        return ""
+    unstaged = _run_git(project_root, ["diff", "--no-color"], check=False).stdout
+    staged = _run_git(project_root, ["diff", "--cached", "--no-color"], check=False).stdout
+    parts = [p.strip() for p in (staged, unstaged) if p.strip()]
+    return "\n\n".join(parts)
+
+
 def current_branch(project_root: Path) -> str:
     """Return the current branch name."""
     res = _run_git(project_root, ["rev-parse", "--abbrev-ref", "HEAD"])

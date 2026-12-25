@@ -229,53 +229,79 @@ def main(
         raise typer.Exit()
 
 
-def _run_hardware_check(
+@dataclass(frozen=True)
+class HealthCheckItem:
+    """Single structured check row shared by `localcode check` and the local web UI."""
+
+    name: str
+    status: str  # "PASS" | "WARNING" | "FAIL"
+    detail: str
+
+
+def _plain_status(rich_status: str) -> str:
+    if "PASS" in rich_status:
+        return "PASS"
+    if "WARNING" in rich_status:
+        return "WARNING"
+    return "FAIL"
+
+
+def collect_health_report(
     config: LocalCodeConfig,
     *,
     skip_prompt: bool,
     project_root: Path | None = None,
-) -> tuple[Table, bool]:
-    """Run hardware/Ollama checks and return (Rich table, all_ok)."""
-    table = Table(title="localcode hardware & runtime check")
-    table.add_column("Check", style="bold")
-    table.add_column("Status")
-    table.add_column("Details")
-
+    always_check_docker: bool = False,
+    client_factory: Any | None = None,
+) -> tuple[list[HealthCheckItem], bool, float | None]:
+    """Run hardware, Ollama, GPU, and Docker checks; return (items, all_ok, gpu_percent)."""
+    items: list[HealthCheckItem] = []
     all_ok = True
+    gpu_percent: float | None = None
 
     for env_res in inspect_ollama_env():
-        status_text = "[green]PASS[/green]" if env_res.passed else "[red]FAIL[/red]"
         if not env_res.passed:
             all_ok = False
-        table.add_row(f"Env: {env_res.name}", status_text, env_res.detail)
+        items.append(
+            HealthCheckItem(
+                name=f"Env: {env_res.name}",
+                status="PASS" if env_res.passed else "FAIL",
+                detail=env_res.detail,
+            )
+        )
 
-    with OllamaClient(config) as client:
+    factory = client_factory or OllamaClient
+    with factory(config) as client:
         ollama_up = False
         try:
             version_info = client.check_health()
             ollama_up = True
             ver = version_info.get("version", "unknown")
-            table.add_row("Ollama server", "[green]PASS[/green]", f"reachable at {config.ollama_url} (v{ver})")
+            items.append(
+                HealthCheckItem("Ollama server", "PASS", f"reachable at {config.ollama_url} (v{ver})")
+            )
         except OllamaError as exc:
             all_ok = False
-            table.add_row("Ollama server", "[red]FAIL[/red]", str(exc))
+            items.append(HealthCheckItem("Ollama server", "FAIL", str(exc)))
 
         model_found = False
         if ollama_up:
             try:
                 model_found = client.has_model(config.model)
                 if model_found:
-                    table.add_row("Model installed", "[green]PASS[/green]", config.model)
+                    items.append(HealthCheckItem("Model installed", "PASS", config.model))
                 else:
                     all_ok = False
-                    table.add_row(
-                        "Model installed",
-                        "[red]FAIL[/red]",
-                        f"{config.model} not found (run: ollama pull {config.model})",
+                    items.append(
+                        HealthCheckItem(
+                            "Model installed",
+                            "FAIL",
+                            f"{config.model} not found (run: ollama pull {config.model})",
+                        )
                     )
             except OllamaError as exc:
                 all_ok = False
-                table.add_row("Model installed", "[red]FAIL[/red]", str(exc))
+                items.append(HealthCheckItem("Model installed", "FAIL", str(exc)))
 
         if ollama_up and model_found and not skip_prompt:
             try:
@@ -286,27 +312,31 @@ def _run_hardware_check(
                     num_predict=16,
                 )
                 preview = reply.strip().splitlines()[0] if reply.strip() else "(empty)"
-                table.add_row(
-                    f"Test prompt (num_ctx={config.num_ctx})",
-                    "[green]PASS[/green]",
-                    f"response: {preview[:60]}",
+                items.append(
+                    HealthCheckItem(
+                        f"Test prompt (num_ctx={config.num_ctx})",
+                        "PASS",
+                        f"response: {preview[:60]}",
+                    )
                 )
             except OllamaError as exc:
                 all_ok = False
-                table.add_row(f"Test prompt (num_ctx={config.num_ctx})", "[red]FAIL[/red]", str(exc))
+                items.append(HealthCheckItem(f"Test prompt (num_ctx={config.num_ctx})", "FAIL", str(exc)))
 
             try:
                 running = client.get_running_models()
                 match = _find_running_model(running, config.model)
+                if match is not None:
+                    gpu_percent = match.gpu_percent
                 gpu_status, gpu_detail, gpu_ok = _evaluate_gpu_allocation(
                     match, config, skip_prompt=False
                 )
                 if not gpu_ok:
                     all_ok = False
-                table.add_row("GPU allocation (/api/ps)", gpu_status, gpu_detail)
+                items.append(HealthCheckItem("GPU allocation (/api/ps)", _plain_status(gpu_status), gpu_detail))
             except OllamaError as exc:
                 all_ok = False
-                table.add_row("GPU allocation (/api/ps)", "[red]FAIL[/red]", str(exc))
+                items.append(HealthCheckItem("GPU allocation (/api/ps)", "FAIL", str(exc)))
 
             try:
                 probe = client.chat_structured(
@@ -320,59 +350,92 @@ def _run_hardware_check(
                     num_ctx=config.num_ctx,
                     num_predict=64,
                 )
-                table.add_row(
-                    "Structured output (Pydantic)",
-                    "[green]PASS[/green]",
-                    f"status={probe.status!r}, ok={probe.ok}",
+                items.append(
+                    HealthCheckItem(
+                        "Structured output (Pydantic)",
+                        "PASS",
+                        f"status={probe.status!r}, ok={probe.ok}",
+                    )
                 )
             except OllamaError as exc:
                 all_ok = False
-                table.add_row("Structured output (Pydantic)", "[red]FAIL[/red]", str(exc))
+                items.append(HealthCheckItem("Structured output (Pydantic)", "FAIL", str(exc)))
 
         elif ollama_up and model_found and skip_prompt:
             try:
                 running = client.get_running_models()
                 match = _find_running_model(running, config.model)
+                if match is not None:
+                    gpu_percent = match.gpu_percent
                 gpu_status, gpu_detail, gpu_ok = _evaluate_gpu_allocation(
                     match, config, skip_prompt=True
                 )
                 if not gpu_ok:
                     all_ok = False
-                table.add_row("GPU allocation (/api/ps)", gpu_status, gpu_detail)
+                items.append(HealthCheckItem("GPU allocation (/api/ps)", _plain_status(gpu_status), gpu_detail))
             except OllamaError as exc:
                 all_ok = False
-                table.add_row("GPU allocation (/api/ps)", "[red]FAIL[/red]", str(exc))
+                items.append(HealthCheckItem("GPU allocation (/api/ps)", "FAIL", str(exc)))
 
-    if config.sandbox == "docker":
+    if config.sandbox == "docker" or always_check_docker:
         root = (project_root or Path.cwd()).resolve()
         daemon_ok, daemon_detail = check_docker_daemon()
-        table.add_row(
-            "Docker daemon",
-            "[green]PASS[/green]" if daemon_ok else "[red]FAIL[/red]",
-            daemon_detail if daemon_ok else f"{daemon_detail}. Start Docker Desktop and retry.",
-        )
-        if not daemon_ok:
-            all_ok = False
-        else:
+        if daemon_ok:
+            items.append(HealthCheckItem("Docker daemon", "PASS", daemon_detail))
             image_name = resolve_docker_image(config, root)
             if docker_image_exists(image_name):
-                table.add_row("Docker sandbox image", "[green]PASS[/green]", image_name)
+                items.append(HealthCheckItem("Docker sandbox image", "PASS", image_name))
                 needs_rebuild, rebuild_msg = check_rebuild_needed(root, image_name)
-                if needs_rebuild:
-                    table.add_row(
+                items.append(
+                    HealthCheckItem(
                         "Sandbox requirements hash",
-                        "[yellow]WARNING[/yellow]",
+                        "WARNING" if needs_rebuild else "PASS",
                         rebuild_msg,
                     )
-                else:
-                    table.add_row("Sandbox requirements hash", "[green]PASS[/green]", rebuild_msg)
-            else:
-                all_ok = False
-                table.add_row(
-                    "Docker sandbox image",
-                    "[red]FAIL[/red]",
-                    f"Image '{image_name}' not found. Run `localcode sandbox build`.",
                 )
+            else:
+                if config.sandbox == "docker":
+                    all_ok = False
+                items.append(
+                    HealthCheckItem(
+                        "Docker sandbox image",
+                        "FAIL" if config.sandbox == "docker" else "WARNING",
+                        f"Image '{image_name}' not found. Run `localcode sandbox build`.",
+                    )
+                )
+        else:
+            if config.sandbox == "docker":
+                all_ok = False
+            items.append(
+                HealthCheckItem(
+                    "Docker daemon",
+                    "FAIL" if config.sandbox == "docker" else "WARNING",
+                    f"{daemon_detail}. Start Docker Desktop and retry.",
+                )
+            )
+
+    return items, all_ok, gpu_percent
+
+
+def _run_hardware_check(
+    config: LocalCodeConfig,
+    *,
+    skip_prompt: bool,
+    project_root: Path | None = None,
+) -> tuple[Table, bool]:
+    """Run hardware/Ollama checks and return (Rich table, all_ok)."""
+    items, all_ok, _ = collect_health_report(
+        config, skip_prompt=skip_prompt, project_root=project_root
+    )
+    table = Table(title="localcode hardware & runtime check")
+    table.add_column("Check", style="bold")
+    table.add_column("Status")
+    table.add_column("Details")
+
+    color_map = {"PASS": "green", "WARNING": "yellow", "FAIL": "red"}
+    for item in items:
+        color = color_map.get(item.status, "white")
+        table.add_row(item.name, f"[{color}]{item.status}[/{color}]", item.detail)
 
     return table, all_ok
 
@@ -826,3 +889,15 @@ def watch(
             )
         except KeyboardInterrupt:
             console.print("Stopped watching .agent/modules/.")
+
+
+@app.command()
+def ui(
+    port: int = typer.Option(8765, "--port", help="Local loopback port for the web UI."),
+) -> None:
+    """Start the offline local web UI bound strictly to 127.0.0.1."""
+    from localcode.ui import start_ui_server
+
+    project_root = Path.cwd().resolve()
+    console.print(f"[green]Starting localcode web UI[/green] at http://127.0.0.1:{port} for {project_root}")
+    start_ui_server(project_root, host="127.0.0.1", port=port)
