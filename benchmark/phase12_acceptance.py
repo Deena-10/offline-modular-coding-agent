@@ -17,18 +17,25 @@ from localcode.test_guard import cleanup_docker_artifacts, safe_make_workspace, 
 from localcode.ui import create_app
 
 
-def _fix_examples_if_needed(modules: list[dict]) -> list[dict]:
-    """Simulate user reviewing UNVERIFIED examples and ensuring 3-5 consistent examples per card."""
+def _apply_handwritten_examples(modules: list[dict]) -> list[dict]:
+    """Replace AI-drafted examples with hand-written verified examples while keeping Planner ids/files/deps."""
+    m1_examples = [
+        "normalize_text('  Hello World ') -> 'hello-world'",
+        "normalize_text('A  B') -> 'a-b'",
+        "normalize_text('') -> ''",
+    ]
+    m2_examples = [
+        "make_slug('My Title') -> 'my-title'",
+        "make_slug('My Title', prefix='post') -> 'post-my-title'",
+        "make_slug('') -> ''",
+    ]
     fixed: list[dict] = []
-    for mod in modules:
+    for idx, mod in enumerate(modules):
         m = dict(mod)
-        exs = [str(e).strip() for e in (m.get("examples") or []) if str(e).strip()]
-        if len(exs) < 3:
-            ifaces = m.get("interfaces") or ["run(x)"]
-            fn_sig = str(ifaces[0]).split("(")[0].replace("def ", "").strip() or "fn"
-            while len(exs) < 3:
-                exs.append(f"{fn_sig}('sample_{len(exs) + 1}') -> valid result")
-        m["examples"] = exs[:5]
+        if idx == 0:
+            m["examples"] = list(m1_examples)
+        elif idx == 1:
+            m["examples"] = list(m2_examples)
         fixed.append(m)
     return fixed
 
@@ -98,15 +105,22 @@ def main() -> int:
         for d in drafts:
             print(f"  - {d['id']} | deps={d.get('depends_on')} | examples={len(d.get('examples', []))} | warn={d.get('warning')}")
 
-        # 4. Fix examples by hand & approve
+        # 4. Apply hand-written verified examples & approve
         t0 = time.monotonic()
-        edited = _fix_examples_if_needed(drafts)
+        edited = _apply_handwritten_examples(drafts)
+        print("[INFO] 4a. Final examples applied to Planner cards:")
+        for d in edited:
+            print(f"  - {d['id']}: {d['examples']}")
         r_val = client.post("/api/plan/validate", headers=headers, json={"modules": edited})
-        assert r_val.status_code == 200 and r_val.json()["valid"], f"validate failed: {r_val.text}"
+        if r_val.status_code != 200 or not r_val.json()["valid"]:
+            print(f"[FAIL] 4. Plan validation failed ({round(time.monotonic() - t0, 2)}s): {r_val.text}")
+            return 1
         r_app = client.post("/api/plan/approve", headers=headers, json={"modules": edited})
         t_approve = round(time.monotonic() - t0, 2)
-        assert r_app.status_code == 200, f"approve failed: {r_app.text}"
-        print(f"[PASS] 4. Fixed/verified examples and approved specs: {r_app.json()['written']} ({t_approve}s)")
+        if r_app.status_code != 200:
+            print(f"[FAIL] 4. Approve failed ({t_approve}s): {r_app.text}")
+            return 1
+        print(f"[PASS] 4. Approved specs saved: {r_app.json()['written']} ({t_approve}s)")
 
         # Verify nothing ran automatically before Run
         assert client.get("/api/job", headers=headers).json()["running"] is False
@@ -124,50 +138,71 @@ def main() -> int:
         # 5. Run all with Docker
         t0 = time.monotonic()
         r_run = client.post("/api/run/all", headers=headers, json={})
-        assert r_run.status_code == 200, f"run/all start failed: {r_run.text}"
+        if r_run.status_code != 200:
+            print(f"[FAIL] 5. Run All start failed ({round(time.monotonic() - t0, 2)}s): {r_run.text}")
+            return 1
         while True:
             time.sleep(1.5)
             job = client.get("/api/job", headers=headers).json()
             if not job["running"]:
                 break
         t_run = round(time.monotonic() - t0, 2)
-        print(f"[INFO] 5. Run All finished status={job['status']} ({t_run}s)")
+        run_ok = job["status"] == "passing"
+        print(f"[{'PASS' if run_ok else 'FAIL'}] 5. Run All finished status={job['status']} ({t_run}s)")
+        if job.get("error"):
+            print(f"  job_error: {job['error']}")
         for out in job.get("outcomes", []):
-            print(f"  - {out['module_id']}: {out['status']} (retries={out['retry_count']})")
+            rep = str(out.get("report", "")).splitlines()[0] if out.get("report") else ""
+            print(f"  - {out['module_id']}: {out['status']} (retries={out['retry_count']}) {rep}")
 
         # 6. View Results
+        t0 = time.monotonic()
         r_res = client.get("/api/results", headers=headers)
-        assert r_res.status_code == 200
+        t_res = round(time.monotonic() - t0, 2)
+        if r_res.status_code != 200:
+            print(f"[FAIL] 6. Results view failed ({t_res}s): {r_res.text}")
+            return 1
         res_data = r_res.json()
         print(
             f"[PASS] 6. Results view: {len(res_data['files'])} files, "
-            f"{len(res_data['logs'])} logs, {len(res_data['audit_events'])} audit events"
+            f"{len(res_data['logs'])} logs, {len(res_data['audit_events'])} audit events ({t_res}s)"
         )
 
         # 7 & 8. Accept merge + Undo
+        t0 = time.monotonic()
         r_prev = client.get("/api/merge/preview", headers=headers)
-        assert r_prev.status_code == 200, f"merge preview failed: {r_prev.text}"
+        t_prev = round(time.monotonic() - t0, 2)
+        if r_prev.status_code != 200:
+            print(f"[FAIL] 7a. Merge preview failed ({t_prev}s): {r_prev.text}")
+            return 1
         prev = r_prev.json()
-        print(f"[PASS] 7a. Merge preview: {prev['agent_branch']} -> {prev['base_branch']} ({len(prev['commits'])} commits)")
-        if prev["has_passing"]:
-            t0 = time.monotonic()
-            r_merge = client.post("/api/merge", headers=headers, json={"confirm": True})
-            t_merge = round(time.monotonic() - t0, 2)
-            assert r_merge.status_code == 200, f"merge failed: {r_merge.text}"
-            m = r_merge.json()
-            print(f"[PASS] 7b. Accepted merge into {m['base_branch']} (tag={m['safety_tag']}, {t_merge}s)")
+        print(f"[PASS] 7a. Merge preview: {prev['agent_branch']} -> {prev['base_branch']} ({len(prev['commits'])} commits, {t_prev}s)")
 
-            t0 = time.monotonic()
-            r_undo = client.post(
-                "/api/merge/undo",
-                headers=headers,
-                json={"safety_tag": m["safety_tag"], "base_branch": m["base_branch"], "confirm": True},
-            )
-            t_undo = round(time.monotonic() - t0, 2)
-            assert r_undo.status_code == 200, f"undo merge failed: {r_undo.text}"
-            print(f"[PASS] 8. Undid accepted merge back to {r_undo.json()['restored_commit'][:8]} ({t_undo}s)")
-        else:
-            print("[SKIP] 7b/8. No module passed in Run All, so Accept Merge was blocked by guard as designed.")
+        if not run_ok or not prev["has_passing"]:
+            print("[FAIL] 7b/8. Run All did not pass, so Accept Merge cannot complete acceptance.")
+            print(f"TOTAL ACCEPTANCE TIME: {round(time.monotonic() - t_total0, 2)}s")
+            return 1
+
+        t0 = time.monotonic()
+        r_merge = client.post("/api/merge", headers=headers, json={"confirm": True})
+        t_merge = round(time.monotonic() - t0, 2)
+        if r_merge.status_code != 200:
+            print(f"[FAIL] 7b. Accept merge failed ({t_merge}s): {r_merge.text}")
+            return 1
+        m = r_merge.json()
+        print(f"[PASS] 7b. Accepted merge into {m['base_branch']} (tag={m['safety_tag']}, {t_merge}s)")
+
+        t0 = time.monotonic()
+        r_undo = client.post(
+            "/api/merge/undo",
+            headers=headers,
+            json={"safety_tag": m["safety_tag"], "base_branch": m["base_branch"], "confirm": True},
+        )
+        t_undo = round(time.monotonic() - t0, 2)
+        if r_undo.status_code != 200:
+            print(f"[FAIL] 8. Undo merge failed ({t_undo}s): {r_undo.text}")
+            return 1
+        print(f"[PASS] 8. Undid accepted merge back to {r_undo.json()['restored_commit'][:8]} ({t_undo}s)")
 
         print(f"TOTAL ACCEPTANCE TIME: {round(time.monotonic() - t_total0, 2)}s")
         return 0

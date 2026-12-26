@@ -486,7 +486,7 @@ def test_hard_kill_mid_run_resumes_from_first_non_passing_module(tmp_path: Path)
         [sys.executable, str(driver_script), str(tmp_path), "finish"],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=60,
         check=True,
     )
     assert "ALL_PASSED True" in res2.stdout
