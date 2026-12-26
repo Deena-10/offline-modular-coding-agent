@@ -7,12 +7,14 @@ from pathlib import Path
 from localcode.adapters.base import LanguageAdapter, LanguagePrompts
 from localcode.adapters.go import GoAdapter
 from localcode.adapters.java import JavaAdapter
+from localcode.adapters.javascript import JavaScriptAdapter
 from localcode.adapters.python import PythonAdapter
 
 _ADAPTERS: dict[str, LanguageAdapter] = {
     "python": PythonAdapter(),
     "go": GoAdapter(),
     "java": JavaAdapter(),
+    "javascript": JavaScriptAdapter(),
 }
 
 
@@ -45,6 +47,7 @@ def detect_project_language(project_root: Path) -> str:
 __all__ = [
     "GoAdapter",
     "JavaAdapter",
+    "JavaScriptAdapter",
     "LanguageAdapter",
     "LanguagePrompts",
     "PythonAdapter",

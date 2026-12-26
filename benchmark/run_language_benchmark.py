@@ -65,7 +65,39 @@ def _init_language_workspace(ws: Path, language: str) -> None:
             encoding="utf-8",
         )
     elif language == "javascript":
-        pass
+        import json as _json
+
+        (ws / "package.json").write_text(
+            _json.dumps(
+                {
+                    "name": "js-bench",
+                    "version": "1.0.0",
+                    "type": "module",
+                    "scripts": {"test": "vitest run"},
+                    "dependencies": {"zod": "^3.23.8"},
+                    "devDependencies": {"vitest": "^2.1.0", "typescript": "^5.7.0"},
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        (ws / "tsconfig.json").write_text(
+            _json.dumps(
+                {
+                    "compilerOptions": {
+                        "target": "ES2022",
+                        "module": "ESNext",
+                        "moduleResolution": "Bundler",
+                        "strict": True,
+                        "skipLibCheck": True,
+                        "noEmit": True,
+                    },
+                    "include": ["src/**/*", "tests/**/*"],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
     elif language == "react":
         pass
     elif language == "rust":
