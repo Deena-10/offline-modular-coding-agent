@@ -9,12 +9,14 @@ from localcode.adapters.go import GoAdapter
 from localcode.adapters.java import JavaAdapter
 from localcode.adapters.javascript import JavaScriptAdapter
 from localcode.adapters.python import PythonAdapter
+from localcode.adapters.react import ReactAdapter
 
 _ADAPTERS: dict[str, LanguageAdapter] = {
     "python": PythonAdapter(),
     "go": GoAdapter(),
     "java": JavaAdapter(),
     "javascript": JavaScriptAdapter(),
+    "react": ReactAdapter(),
 }
 
 
@@ -51,6 +53,7 @@ __all__ = [
     "LanguageAdapter",
     "LanguagePrompts",
     "PythonAdapter",
+    "ReactAdapter",
     "detect_project_language",
     "get_adapter",
     "list_adapters",

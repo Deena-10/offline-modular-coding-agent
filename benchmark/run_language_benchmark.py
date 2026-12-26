@@ -99,7 +99,47 @@ def _init_language_workspace(ws: Path, language: str) -> None:
             encoding="utf-8",
         )
     elif language == "react":
-        pass
+        import json as _json
+
+        (ws / "package.json").write_text(
+            _json.dumps(
+                {
+                    "name": "react-bench",
+                    "version": "1.0.0",
+                    "type": "module",
+                    "scripts": {"test": "vitest run --environment jsdom"},
+                    "dependencies": {"react": "^18.3.1", "react-dom": "^18.3.1", "clsx": "^2.1.1"},
+                    "devDependencies": {
+                        "vitest": "^2.1.0",
+                        "typescript": "^5.7.0",
+                        "@types/react": "^18.3.0",
+                        "@types/react-dom": "^18.3.0",
+                        "@testing-library/react": "^16.0.0",
+                        "jsdom": "^25.0.0",
+                    },
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        (ws / "tsconfig.json").write_text(
+            _json.dumps(
+                {
+                    "compilerOptions": {
+                        "target": "ES2022",
+                        "module": "ESNext",
+                        "moduleResolution": "Bundler",
+                        "jsx": "react-jsx",
+                        "strict": True,
+                        "skipLibCheck": True,
+                        "noEmit": True,
+                    },
+                    "include": ["src/**/*", "tests/**/*"],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
     elif language == "rust":
         pass
 

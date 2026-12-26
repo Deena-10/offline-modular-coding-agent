@@ -26,3 +26,12 @@
 - Avg Time/Module: **53.71s**
 - Failure Categories: `{'fixer_no_change': 3, 'patch_failed': 5, 'bad_code': 2, 'blocked_by_dep': 3}`
 - Image Sizes: base=`555.7 MB`, project=`678.6 MB`
+
+## REACT Benchmark (3 runs, Docker sandbox)
+- Date (UTC): 2026-12-26T15:55:43.825323+00:00
+- Rating: **experimental** (8/24 = 33.3%)
+- Standalone+Backend (5 specs x 3): **5/15**
+- 3-Module Chain (3 specs x 3): **3/9**
+- Avg Time/Module: **56.41s**
+- Failure Categories: `{'fixer_no_change': 8, 'patch_failed': 5, 'blocked_by_dep': 3}`
+- Image Sizes: base=`751.5 MB`, project=`903.6 MB`
