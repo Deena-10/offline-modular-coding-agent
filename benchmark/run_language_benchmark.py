@@ -36,7 +36,34 @@ def _init_language_workspace(ws: Path, language: str) -> None:
             encoding="utf-8",
         )
     elif language == "java":
-        pass  # populated by Java template
+        (ws / "pom.xml").write_text(
+            """<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.bench</groupId>
+  <artifactId>bench</artifactId>
+  <version>1.0.0</version>
+  <properties>
+    <maven.compiler.source>22</maven.compiler.source>
+    <maven.compiler.target>22</maven.compiler.target>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+  <dependencies>
+    <dependency>
+      <groupId>org.apache.commons</groupId>
+      <artifactId>commons-lang3</artifactId>
+      <version>3.17.0</version>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>5.11.0</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+</project>
+""",
+            encoding="utf-8",
+        )
     elif language == "javascript":
         pass
     elif language == "react":
