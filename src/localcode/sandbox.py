@@ -57,10 +57,17 @@ def compute_requirements_hash(project_root: Path) -> str:
     return hashlib.sha256(req_path.read_bytes()).hexdigest()
 
 
-def check_rebuild_needed(project_root: Path, image_name: str) -> tuple[bool, str]:
-    """Check whether requirements.txt or image target changed since last sandbox build."""
+def check_rebuild_needed(
+    project_root: Path,
+    image_name: str,
+    *,
+    language: str = "python",
+) -> tuple[bool, str]:
+    """Check whether manifest or image target changed since last sandbox build."""
+    from localcode.adapters import get_adapter
+
     hash_path = resolve_in_jail(project_root, ".agent/sandbox/requirements.sha256")
-    current_hash = compute_requirements_hash(project_root)
+    current_hash = get_adapter(language).manifest_hash(project_root)
     if not hash_path.is_file():
         return (
             True,
@@ -331,7 +338,9 @@ def build_sandbox_image(
         detail = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
         raise SandboxError(f"docker build -t {image_name} failed:\n{detail}")
 
-    req_hash = compute_requirements_hash(root)
+    from localcode.adapters import get_adapter
+
+    req_hash = get_adapter(config.language).manifest_hash(root)
     hash_path = resolve_in_jail(root, ".agent/sandbox/requirements.sha256")
     hash_payload = {
         "image_name": image_name,
@@ -400,6 +409,7 @@ def build_docker_run_args(
     inner_args: Sequence[str],
     *,
     container_name: str,
+    extra_env: dict[str, str] | None = None,
 ) -> list[str]:
     """Wrap inner test command as a hardened docker run argument list (never shell=True)."""
     root = project_root.resolve()
@@ -433,6 +443,10 @@ def build_docker_run_args(
         "-v",
         f"{root}:{CONTAINER_WORKDIR}",
     ]
+
+    if extra_env:
+        for k, v in extra_env.items():
+            args.extend(["-e", f"{k}={v}"])
 
     git_path = root / ".git"
     if git_path.exists():

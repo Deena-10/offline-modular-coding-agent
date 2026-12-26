@@ -29,7 +29,7 @@ def test_python_adapter_implements_protocol_and_registry() -> None:
     assert isinstance(adapter, PythonAdapter)
     assert adapter.name == "python"
     assert adapter.supported is True
-    assert [a.name for a in list_adapters(supported_only=True)] == ["python"]
+    assert "python" in [a.name for a in list_adapters(supported_only=True)]
 
     with pytest.raises(ValueError, match="Unsupported language"):
         get_adapter("cobol")
@@ -116,6 +116,6 @@ def test_config_language_validation_and_ui_project_language(tmp_path: Path) -> N
     client = TestClient(create_app(tmp_path))
     data = client.get("/api/project").json()
     assert data["language"] == "python"
-    assert data["supported_languages"] == ["python"]
+    assert "python" in data["supported_languages"]
     assert "Language: python" in data["spec_template"]
 

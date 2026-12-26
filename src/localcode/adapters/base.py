@@ -31,6 +31,7 @@ class LanguageAdapter(Protocol):
     name: str
     display_name: str
     supported: bool
+    experimental: bool
     base_image_name: str
     source_extension: str
     default_source_dirs: tuple[str, ...]
@@ -80,6 +81,16 @@ class LanguageAdapter(Protocol):
         duration: float = 0.0,
     ) -> TestResult:
         """Parse raw test output/reports into structured TestResult with stable error hash."""
+        ...
+
+    def index_file(
+        self,
+        file_path: Path,
+        project_root: Path,
+        *,
+        source_dirs: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Extract signatures from a single source file."""
         ...
 
     def update_context_map(

@@ -298,6 +298,7 @@
       <span id="hdr-project" class="pill">project: ...</span>
       <span id="hdr-branch" class="pill">branch: -</span>
       <span id="hdr-sandbox" class="pill">sandbox: -</span>
+      <span id="hdr-language" class="pill">lang: -</span>
     </div>
     <div class="row">
       <span id="hdr-gpu" class="pill">GPU: -</span>
@@ -698,6 +699,13 @@
       const sbx = document.getElementById("hdr-sandbox");
       sbx.textContent = `sandbox: ${data.sandbox}`;
       sbx.className = "pill " + (data.sandbox === "docker" ? "pass" : "warn");
+      const langPill = document.getElementById("hdr-language");
+      if (langPill) {
+        const langOpt = (data.language_options || []).find((o) => o.name === data.language);
+        const isExp = Boolean(langOpt && langOpt.experimental);
+        langPill.textContent = `lang: ${data.language || "python"}${isExp ? " (experimental)" : ""}`;
+        langPill.className = "pill " + (isExp ? "warn" : "pass");
+      }
 
       const warnEl = document.getElementById("run-sandbox-warning");
       if (data.run_blocked_reason) {

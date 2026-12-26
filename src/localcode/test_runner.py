@@ -465,6 +465,20 @@ def _execute_test_subprocess(
         stderr = (partial_err or "") + (rem_err or "")
 
     duration = round(time.monotonic() - start, 3)
+    if config.language != "python":
+        from localcode.adapters import get_adapter
+
+        return get_adapter(config.language).parse_test_results(
+            stdout,
+            stderr,
+            proc.returncode or 0,
+            root,
+            config,
+            junit_xml_path=junit_path,
+            timed_out=timed_out,
+            duration=duration,
+        )
+
     combined = "\n".join(part for part in (warning_prefix.strip(), stdout.strip(), stderr.strip()) if part)
     capped = cap_output(combined, config.output_cap_chars)
 
@@ -545,7 +559,7 @@ def run_tests(
             )
 
         warning_prefix = ""
-        needs_rebuild, rebuild_msg = check_rebuild_needed(root, image_name)
+        needs_rebuild, rebuild_msg = check_rebuild_needed(root, image_name, language=config.language)
         if needs_rebuild:
             warning_prefix = f"WARNING: {rebuild_msg}"
             warnings.warn(warning_prefix, RuntimeWarning, stacklevel=2)
@@ -554,12 +568,21 @@ def run_tests(
         tmp_dir.mkdir(parents=True, exist_ok=True)
         host_junit = tmp_dir / f"junit_{uuid.uuid4().hex[:10]}.xml"
         container_name = make_container_name()
-        cmd = build_test_command(
-            config,
-            root,
-            junit_xml_path=host_junit,
-            container_name=container_name,
-        )
+        if config.language != "python":
+            from localcode.adapters import get_adapter
+
+            cmd = get_adapter(config.language).build_test_command(
+                config,
+                root,
+                container_name=container_name,
+            )
+        else:
+            cmd = build_test_command(
+                config,
+                root,
+                junit_xml_path=host_junit,
+                container_name=container_name,
+            )
         append_audit_event(
             root,
             "docker_start",
@@ -595,7 +618,12 @@ def run_tests(
     junit_dir = agent_dir / "sandbox" / "tmp" / f"host_{uuid.uuid4().hex[:10]}"
     junit_dir.mkdir(parents=True, exist_ok=True)
     junit_path = junit_dir / "report.xml"
-    cmd = build_test_command(config, root, junit_xml_path=junit_path)
+    if config.language != "python":
+        from localcode.adapters import get_adapter
+
+        cmd = get_adapter(config.language).build_test_command(config, root)
+    else:
+        cmd = build_test_command(config, root, junit_xml_path=junit_path)
     sub_env = _prepare_host_sub_env(root, config)
     append_audit_event(
         root,

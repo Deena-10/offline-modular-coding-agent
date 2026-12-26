@@ -18,7 +18,7 @@ from localcode.llm.prompts import (
     FIXER_SYSTEM_PROMPT,
     TESTER_SYSTEM_PROMPT,
 )
-from localcode.symbol_indexer import IndexUpdateResult, update_context_map_incremental
+from localcode.symbol_indexer import IndexUpdateResult, index_python_file, update_context_map_incremental
 from localcode.test_runner import (
     ErrorItem,
     TestResult,
@@ -41,6 +41,7 @@ class PythonAdapter:
     name: str = "python"
     display_name: str = "Python"
     supported: bool = True
+    experimental: bool = False
     base_image_name: str = PYTHON_BASE_IMAGE
     source_extension: str = ".py"
     default_source_dirs: tuple[str, ...] = ("src",)
@@ -159,6 +160,19 @@ class PythonAdapter:
             raw_tail=capped,
             duration=duration,
             error_hash=err_hash,
+        )
+
+    def index_file(
+        self,
+        file_path: Path,
+        project_root: Path,
+        *,
+        source_dirs: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        return index_python_file(
+            file_path,
+            project_root,
+            source_dirs=source_dirs if source_dirs is not None else self.default_source_dirs,
         )
 
     def update_context_map(

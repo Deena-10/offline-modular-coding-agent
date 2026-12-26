@@ -208,13 +208,19 @@ struct BackendProcess {
 impl BackendProcess {
     fn spawn() -> Result<Self, String> {
         let token = generate_hex_token();
+        let repo_root = find_repo_root();
         let python_exe = env::var_os("LOCALCODE_PYTHON")
             .map(PathBuf::from)
             .filter(|p| p.is_file())
+            .or_else(|| {
+                repo_root
+                    .as_ref()
+                    .map(|r| r.join(".venv").join("Scripts").join("python.exe"))
+                    .filter(|p| p.is_file())
+            })
             .unwrap_or_else(|| PathBuf::from("python"));
 
         let parent_env: BTreeMap<String, String> = env::vars().collect();
-        let repo_root = find_repo_root();
         let allowlisted_env =
             build_backend_env_allowlist(&parent_env, repo_root.as_deref(), &token)?;
 

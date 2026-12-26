@@ -634,6 +634,14 @@ def create_app(
             "non_throwaway_reason": nt_reason,
             "language": cfg.language,
             "supported_languages": [a.name for a in list_adapters(supported_only=True)],
+            "language_options": [
+                {
+                    "name": a.name,
+                    "display_name": a.display_name,
+                    "experimental": bool(getattr(a, "experimental", False)),
+                }
+                for a in list_adapters(supported_only=True)
+            ],
             "spec_template": get_adapter(cfg.language).spec_template(),
         }
 

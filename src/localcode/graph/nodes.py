@@ -422,13 +422,13 @@ def coder_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
             messages.append(
                 {
                     "role": "user",
-                    "content": f"Format error: {exc}. Output ONLY one fenced ```python code block.",
+                    "content": f"Format error: {exc}. Output ONLY one fenced ```{adapter.name} code block.",
                 }
             )
 
     write_whole_file(workspace, rel_path, code, confirm_callback=confirm_cb)
     files_written = [*state["files_written"], rel_path]
-    sig_entry = index_python_file(workspace.resolve(rel_path), root, source_dirs=app_config.source_dirs)
+    sig_entry = adapter.index_file(workspace.resolve(rel_path), root, source_dirs=app_config.source_dirs)
     written_sigs = {**state.get("written_signatures", {}), rel_path: sig_entry}
 
     val = adapter.validate_imports(
@@ -454,7 +454,11 @@ def coder_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
             ),
         }
 
-    undef_names = find_undefined_names(code) if val.syntax_error is None else []
+    undef_names = (
+        find_undefined_names(code)
+        if app_config.language == "python" and val.syntax_error is None
+        else []
+    )
     if not val.valid or undef_names:
         tr = _validation_to_test_result(rel_path, val, undef_names)
         return {
@@ -511,7 +515,8 @@ def tester_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         ContextSection(
             priority=PRIORITY_IMPORTS_AND_DEPS,
             name="allowed_imports",
-            content=_format_deps_and_allowed(spec, root, language=app_config.language) + "\n- pytest",
+            content=_format_deps_and_allowed(spec, root, language=app_config.language)
+            + ("\n- pytest" if app_config.language == "python" else ""),
         ),
         ContextSection(priority=PRIORITY_SIGNATURES, name="signatures", content=f"SIGNATURES:\n{sig_text}"),
         ContextSection(priority=PRIORITY_PROJECT_SPEC, name="project_spec", content=_read_project_spec_excerpt(root)),
@@ -560,7 +565,7 @@ def tester_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
             messages.append(
                 {
                     "role": "user",
-                    "content": f"Format error: {exc}. Output ONLY one fenced ```python code block.",
+                    "content": f"Format error: {exc}. Output ONLY one fenced ```{adapter.name} code block.",
                 }
             )
 
@@ -572,7 +577,7 @@ def tester_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         code,
         root,
         app_config,
-        allowed_imports=[*spec.allowed_imports, "pytest"],
+        allowed_imports=[*spec.allowed_imports, *(["pytest"] if app_config.language == "python" else [])],
         context_map={**context_map, **state.get("written_signatures", {})},
         target_rel_path=test_file,
     )
@@ -585,7 +590,11 @@ def tester_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
             "last_failure_reason": "import_error",
             "report": f"Undeclared dependencies in {test_file}: {', '.join(val.missing_dependencies)}",
         }
-    undef_names = find_undefined_names(code) if val.syntax_error is None else []
+    undef_names = (
+        find_undefined_names(code)
+        if app_config.language == "python" and val.syntax_error is None
+        else []
+    )
     if not val.valid or undef_names:
         tr = _validation_to_test_result(test_file, val, undef_names)
         return {
@@ -733,14 +742,17 @@ def _apply_fixer_patch(
 
     if is_regenerate:
         candidate = extract_code_block(patch_body)
-        if is_test_target and existing:
+        if is_test_target and existing and resolved.suffix == ".py":
             candidate = merge_test_functions(existing, candidate)
         if resolved.suffix == ".py":
             candidate = ensure_future_imports_first(candidate)
         if existing and candidate.replace("\r\n", "\n").strip() == existing.replace("\r\n", "\n").strip():
             raise PatchNoOpError("No-op regeneration: output code is identical to the existing file.")
         if is_test_target:
-            validate_test_edit(existing, candidate)
+            if resolved.suffix == ".py":
+                validate_test_edit(existing, candidate)
+            elif not candidate.strip():
+                raise TestEditRejectedError("Rejected test edit: test file cannot be empty.")
         write_whole_file(
             workspace,
             chosen_rel,
@@ -759,7 +771,10 @@ def _apply_fixer_patch(
     if candidate == existing:
         raise PatchNoOpError("No-op patch: replacement produced code identical to the existing file.")
     if is_test_target:
-        validate_test_edit(existing, candidate)
+        if resolved.suffix == ".py":
+            validate_test_edit(existing, candidate)
+        elif not candidate.strip():
+            raise TestEditRejectedError("Rejected test edit: test file cannot be empty.")
     apply_search_replace(
         workspace,
         chosen_rel,
@@ -945,7 +960,7 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
                     "role": "user",
                     "content": (
                         f"SEARCH/REPLACE failed. Output optional `FILE: {chosen_rel}` and the complete "
-                        "corrected file in ONE fenced ```python block."
+                        f"corrected file in ONE fenced ```{adapter.name} block."
                     ),
                 }
             )
@@ -1011,7 +1026,7 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     written_sigs = dict(state.get("written_signatures", {}))
     is_prod = chosen_rel in prod_paths
     if is_prod:
-        written_sigs[chosen_rel] = index_python_file(
+        written_sigs[chosen_rel] = adapter.index_file(
             workspace.resolve(chosen_rel), root, source_dirs=app_config.source_dirs
         )
 
