@@ -52,6 +52,7 @@ from localcode.llm.client import OllamaClient, OllamaError
 from localcode.llm.schemas import FeaturePlan, PlannedModule
 from localcode.planner import (
     PlanValidationError,
+    detect_missing_plan_dependencies,
     plan_feature,
     render_module_spec_markdown,
     validate_feature_plan,
@@ -142,6 +143,7 @@ class PlanDraftRequest(BaseModel):
 class PlanModulesPayload(BaseModel):
     modules: list[PlannedModule]
     project_root: str | None = None
+    confirm_dependency_warnings: bool = False
 
 
 class RunModuleRequest(BaseModel):
@@ -1032,11 +1034,17 @@ def create_app(
         except (PlanValidationError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        dep_warns = detect_missing_plan_dependencies(plan.modules)
         return {
             "modules": [
-                {**mod.model_dump(), "warning": AI_DRAFT_WARNING}
+                {
+                    **mod.model_dump(),
+                    "warning": AI_DRAFT_WARNING,
+                    "dependency_warnings": dep_warns.get(mod.id, []),
+                }
                 for mod in plan.modules
             ],
+            "dependency_warnings": dep_warns,
             "warning": AI_DRAFT_WARNING,
         }
 
@@ -1050,6 +1058,7 @@ def create_app(
             "valid": res.valid,
             "errors": res.errors,
             "missing_dependencies": res.missing_dependencies,
+            "dependency_warnings": res.dependency_warnings,
         }
 
     @fastapi_app.post("/api/plan/approve")
@@ -1062,6 +1071,14 @@ def create_app(
             raise HTTPException(
                 status_code=400,
                 detail="Cannot approve invalid plan: " + "; ".join(val.errors),
+            )
+        if val.dependency_warnings and not payload.confirm_dependency_warnings:
+            summary = "; ".join(
+                f"{mid}: {', '.join(msgs)}" for mid, msgs in val.dependency_warnings.items()
+            )
+            raise HTTPException(
+                status_code=400,
+                detail=f"Dependency warning: {summary}. Fix Depends on or confirm approval.",
             )
         written = write_approved_plan(root, plan)
         for mod in plan.modules:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
 import subprocess
 import uuid
 from collections.abc import Sequence
@@ -15,6 +16,8 @@ from localcode.config import LocalCodeConfig
 from localcode.workspace import resolve_in_jail
 
 CONTAINER_WORKDIR = "/app"
+DOCKER_PROJECT_LABEL = "localcode.project"
+DEFAULT_DOCKER_DATA_DIR = Path("D:/DockerData/DockerDesktopWSL")
 _DOCKER_TAG_RE = re.compile(r"[^a-z0-9-]+")
 
 
@@ -86,17 +89,21 @@ def check_rebuild_needed(project_root: Path, image_name: str) -> tuple[bool, str
 
 
 def generate_dockerfile(project_root: Path) -> str:
-    """Return Dockerfile contents matching section 10.1 (handling projects without requirements.txt)."""
+    """Return Dockerfile contents with localcode.project label and optional requirements.txt."""
+    proj_label = re.sub(r"[^A-Za-z0-9._-]+", "-", project_root.resolve().name).strip("-") or "project"
+    label_line = f'LABEL {DOCKER_PROJECT_LABEL}="{proj_label}"\n'
     req_path = resolve_in_jail(project_root, "requirements.txt")
     if req_path.is_file():
         return (
             "FROM python:3.11-slim\n"
+            f"{label_line}"
             "WORKDIR /app\n"
             "COPY requirements.txt .\n"
             "RUN pip install --no-cache-dir -r requirements.txt pytest\n"
         )
     return (
         "FROM python:3.11-slim\n"
+        f"{label_line}"
         "WORKDIR /app\n"
         "RUN pip install --no-cache-dir pytest\n"
     )
@@ -137,6 +144,127 @@ def docker_image_exists(image_name: str, *, timeout: float = 10.0) -> bool:
     except (OSError, subprocess.TimeoutExpired):
         return False
     return res.returncode == 0
+
+
+def _format_bytes(size_bytes: int) -> str:
+    if size_bytes >= 1024**3:
+        return f"{size_bytes / (1024**3):.2f} GB"
+    return f"{size_bytes / (1024**2):.1f} MB"
+
+
+def get_docker_image_size(image_name: str, *, timeout: float = 10.0) -> str:
+    """Return human-readable size string for a local Docker image, or empty string if unavailable."""
+    try:
+        res = _run_docker(["image", "inspect", "--format", "{{.Size}}", image_name], timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if res.returncode != 0:
+        return ""
+    try:
+        size_val = int(res.stdout.strip())
+    except ValueError:
+        return ""
+    return _format_bytes(size_val)
+
+
+def check_docker_disk_space(
+    docker_data_path: Path = DEFAULT_DOCKER_DATA_DIR,
+    *,
+    min_free_gb: float = 10.0,
+) -> tuple[bool, float | None, str]:
+    """Check free disk space on the drive holding Docker Desktop WSL data."""
+    target = docker_data_path
+    if not target.exists():
+        anchor = Path(docker_data_path.anchor) if docker_data_path.anchor else None
+        if anchor and anchor.exists():
+            target = anchor
+        else:
+            return True, None, f"Docker data path not present ({docker_data_path})"
+    try:
+        usage = shutil.disk_usage(target)
+    except OSError as exc:
+        return True, None, f"Unable to check free space on {target}: {exc}"
+    free_gb = round(usage.free / (1024**3), 2)
+    if free_gb < min_free_gb:
+        return (
+            False,
+            free_gb,
+            f"Low disk space on {docker_data_path}: {free_gb:.2f} GB free (< {min_free_gb:.0f} GB recommended). Run `localcode sandbox clean`.",
+        )
+    return True, free_gb, f"{free_gb:.2f} GB free ({docker_data_path})"
+
+
+def list_labeled_sandbox_images(*, timeout: float = 10.0) -> list[dict[str, str]]:
+    """List only Docker images carrying the localcode.project label."""
+    try:
+        res = _run_docker(
+            [
+                "images",
+                "--filter",
+                f"label={DOCKER_PROJECT_LABEL}",
+                "--format",
+                f"{{{{.Repository}}}}\t{{{{.Tag}}}}\t{{{{.ID}}}}\t{{{{.Size}}}}\t{{{{.Label \"{DOCKER_PROJECT_LABEL}\"}}}}",
+            ],
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if res.returncode != 0:
+        return []
+    items: list[dict[str, str]] = []
+    for line in res.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 5:
+            continue
+        repo, tag, img_id, size_str, proj_label = (p.strip() for p in parts[:5])
+        if not repo or repo == "<none>" or not proj_label:
+            continue
+        ref = repo if tag in {"latest", "<none>", ""} else f"{repo}:{tag}"
+        items.append(
+            {
+                "image": ref,
+                "repository": repo,
+                "tag": tag,
+                "id": img_id,
+                "size": size_str,
+                "project": proj_label,
+            }
+        )
+    return items
+
+
+def remove_labeled_sandbox_image(image_ref: str, *, timeout: float = 20.0) -> tuple[bool, str]:
+    """Remove a Docker image ONLY after confirming it carries a non-empty localcode.project label."""
+    try:
+        inspect = _run_docker(
+            [
+                "image",
+                "inspect",
+                "--format",
+                f"{{{{index .Config.Labels \"{DOCKER_PROJECT_LABEL}\"}}}}",
+                image_ref,
+            ],
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"Failed to inspect image {image_ref}: {exc}"
+
+    if inspect.returncode != 0:
+        return False, inspect.stderr.strip() or f"Image '{image_ref}' not found."
+    label_val = inspect.stdout.strip()
+    if not label_val or label_val == "<no value>":
+        return (
+            False,
+            f"Refused removing '{image_ref}': missing '{DOCKER_PROJECT_LABEL}' label.",
+        )
+
+    try:
+        rm_res = _run_docker(["rmi", image_ref], timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"Failed to remove {image_ref}: {exc}"
+    if rm_res.returncode != 0:
+        return False, rm_res.stderr.strip() or rm_res.stdout.strip() or f"docker rmi failed ({rm_res.returncode})"
+    return True, f"Removed {image_ref}"
 
 
 def build_sandbox_image(

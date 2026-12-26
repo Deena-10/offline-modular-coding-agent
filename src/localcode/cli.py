@@ -25,9 +25,13 @@ from localcode.sandbox import (
     SandboxError,
     build_sandbox_image,
     check_docker_daemon,
+    check_docker_disk_space,
     check_non_throwaway_project,
     check_rebuild_needed,
     docker_image_exists,
+    get_docker_image_size,
+    list_labeled_sandbox_images,
+    remove_labeled_sandbox_image,
     resolve_docker_image,
 )
 from localcode.supply_chain import REPO_ROOT as _DEFAULT_REPO_ROOT
@@ -451,7 +455,9 @@ def collect_health_report(
             items.append(HealthCheckItem("Docker daemon", "PASS", daemon_detail))
             image_name = resolve_docker_image(config, root)
             if docker_image_exists(image_name):
-                items.append(HealthCheckItem("Docker sandbox image", "PASS", image_name))
+                img_size = get_docker_image_size(image_name)
+                img_detail = f"{image_name} ({img_size})" if img_size else image_name
+                items.append(HealthCheckItem("Docker sandbox image", "PASS", img_detail))
                 needs_rebuild, rebuild_msg = check_rebuild_needed(root, image_name)
                 items.append(
                     HealthCheckItem(
@@ -470,6 +476,14 @@ def collect_health_report(
                         f"Image '{image_name}' not found. Run `localcode sandbox build`.",
                     )
                 )
+            disk_ok, _free_gb, disk_msg = check_docker_disk_space()
+            items.append(
+                HealthCheckItem(
+                    "Docker disk space",
+                    "PASS" if disk_ok else "WARNING",
+                    disk_msg,
+                )
+            )
         else:
             if config.sandbox == "docker":
                 all_ok = False
@@ -521,6 +535,42 @@ def sandbox_build() -> None:
     console.print(f"[green]Built Docker image[/green] {result.image_name}")
     console.print(f"Dockerfile: {result.dockerfile_path.relative_to(project_root)}")
     console.print(f"Requirements hash: {result.requirements_hash}")
+
+
+@sandbox_app.command("clean")
+def sandbox_clean() -> None:
+    """List localcode-labeled Docker images and remove them only after per-image confirmation."""
+    images = list_labeled_sandbox_images()
+    if not images:
+        console.print("No localcode-labeled Docker images found.")
+        return
+
+    table = Table(title="LocalCode Sandbox Images")
+    table.add_column("Image")
+    table.add_column("ID")
+    table.add_column("Size")
+    table.add_column("Project")
+    for img in images:
+        ref = f"{img['repository']}:{img['tag']}"
+        table.add_row(ref, img["id"], img["size"], img["project"])
+    console.print(table)
+
+    removed = 0
+    for img in images:
+        ref = f"{img['repository']}:{img['tag']}"
+        if typer.confirm(
+            f"Remove Docker image {ref} ({img['size']}, project={img['project']})?",
+            default=False,
+        ):
+            ok, msg = remove_labeled_sandbox_image(img["id"])
+            if ok:
+                console.print(f"[green]Removed[/green] {ref} ({img['id']})")
+                removed += 1
+            else:
+                console.print(f"[red]Failed to remove {ref}:[/red] {msg}")
+        else:
+            console.print(f"Skipped {ref}")
+    console.print(f"Done. Removed {removed} of {len(images)} image(s).")
 
 
 @app.command()

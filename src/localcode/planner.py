@@ -69,6 +69,52 @@ class PlanValidationResult:
     valid: bool
     errors: list[str] = field(default_factory=list)
     missing_dependencies: list[str] = field(default_factory=list)
+    dependency_warnings: dict[str, list[str]] = field(default_factory=dict)
+
+
+_IFACE_DEF_RE = re.compile(r"\b(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_IFACE_BARE_CALL_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_GENERIC_SYMBOL_NAMES: frozenset[str] = frozenset(
+    {"main", "run", "init", "get", "set", "ok", "test", "str", "int", "float", "bool", "list", "dict"}
+)
+
+
+def _extract_interface_symbols(interfaces: list[str]) -> set[str]:
+    symbols: set[str] = set()
+    for iface in interfaces:
+        m = _IFACE_DEF_RE.search(iface)
+        if m:
+            sym = m.group(1)
+        else:
+            m2 = _IFACE_BARE_CALL_RE.match(iface)
+            sym = m2.group(1) if m2 else ""
+        if sym and sym not in _GENERIC_SYMBOL_NAMES:
+            symbols.add(sym)
+    return symbols
+
+
+def detect_missing_plan_dependencies(modules: list[PlannedModule]) -> dict[str, list[str]]:
+    """Warn when a module's interfaces/examples reference another module's symbols while Depends on is empty."""
+    defined_by_module: dict[str, set[str]] = {
+        mod.id: _extract_interface_symbols(mod.interfaces) for mod in modules
+    }
+    warnings_by_mod: dict[str, list[str]] = {}
+    for mod in modules:
+        if mod.depends_on:
+            continue
+        haystack = "\n".join([*mod.interfaces, *mod.examples])
+        found: list[str] = []
+        for other_id, syms in defined_by_module.items():
+            if other_id == mod.id:
+                continue
+            for sym in sorted(syms):
+                if re.search(rf"\b{re.escape(sym)}\b", haystack):
+                    found.append(
+                        f"Interfaces/examples reference '{sym}' defined in '{other_id}', but Depends on is empty."
+                    )
+        if found:
+            warnings_by_mod[mod.id] = found
+    return warnings_by_mod
 
 
 def _normalize_id_token(raw_id: str) -> str:
@@ -244,10 +290,12 @@ def validate_feature_plan(
             except ModuleSpecError as exc:
                 errors.append(f"Module '{mod.id}' rendered spec invalid: {exc}")
 
+    dep_warnings = detect_missing_plan_dependencies(plan.modules)
     return PlanValidationResult(
         valid=not errors,
         errors=errors,
         missing_dependencies=missing_deps,
+        dependency_warnings=dep_warnings,
     )
 
 

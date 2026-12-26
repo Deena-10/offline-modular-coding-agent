@@ -928,8 +928,9 @@
         const div = document.createElement("div");
         div.className = "health-row";
         const cls = c.status === "PASS" ? "pass" : (c.status === "WARNING" ? "warn" : "fail");
+        const detailHtml = c.detail ? `<div class="muted" style="font-size:10px; margin-top:2px;">${escapeHtml(c.detail)}</div>` : "";
         const fixHtml = c.fix ? `<div class="muted" style="font-size:10px; margin-top:2px;">Fix: ${escapeHtml(c.fix)}</div>` : "";
-        div.innerHTML = `<div style="flex:1;"><div>${escapeHtml(c.name)}</div>${fixHtml}</div><span class="pill ${cls}">${c.status}</span>`;
+        div.innerHTML = `<div style="flex:1;"><div>${escapeHtml(c.name)}</div>${detailHtml}${fixHtml}</div><span class="pill ${cls}">${c.status}</span>`;
         div.title = c.detail;
         list.appendChild(div);
         if (c.name === "Docker daemon") dockerStatus = c.status;
@@ -1181,8 +1182,13 @@
         div.className = "card";
         div.dataset.draftIdx = idx;
         const filesTxt = (mod.files || []).map((f) => `${f.action}: ${f.path}`).join("\n");
+        const depWarnList = mod.dependency_warnings || [];
+        const depWarnHtml = depWarnList.length
+          ? `<div class="alert warn" style="border-color:#d29922;"><strong>Missing Depends on warning:</strong> ${depWarnList.map((w) => escapeHtml(w)).join(" ")}</div>`
+          : "";
         div.innerHTML = `
           <div class="alert warn"><strong>AI-drafted spec with UNVERIFIED examples. Review and fix the examples and acceptance criteria before running.</strong></div>
+          ${depWarnHtml}
           <div class="row">
             <input class="d-id" value="${escapeAttr(mod.id)}" placeholder="Module ID" />
             <input class="d-name" value="${escapeAttr(mod.name)}" placeholder="Title" />
@@ -1222,8 +1228,17 @@
           method: "POST",
           body: JSON.stringify({ modules: state.draftModules }),
         });
-        if (res.valid) {
+        const depWarns = res.dependency_warnings || {};
+        state.draftModules.forEach((m) => {
+          m.dependency_warnings = depWarns[m.id] || [];
+        });
+        renderPlanCards();
+        const warnEntries = Object.entries(depWarns);
+        if (res.valid && warnEntries.length === 0) {
           box.innerHTML = '<div class="alert ok">Plan passed deterministic validation.</div>';
+        } else if (res.valid && warnEntries.length > 0) {
+          const msgs = warnEntries.map(([id, ws]) => `<div>• <strong>${escapeHtml(id)}</strong>: ${ws.map((w) => escapeHtml(w)).join("; ")}</div>`).join("");
+          box.innerHTML = `<div class="alert warn"><strong>Dependency warnings:</strong>${msgs}</div>`;
         } else {
           box.innerHTML = '<div class="alert err">' + res.errors.map((e) => `<div>• ${escapeHtml(e)}</div>`).join("") + '</div>';
         }
@@ -1236,9 +1251,28 @@
       syncAllDrafts();
       const box = document.getElementById("plan-status");
       try {
-        const res = await api("/api/plan/approve", {
+        const val = await api("/api/plan/validate", {
           method: "POST",
           body: JSON.stringify({ modules: state.draftModules }),
+        });
+        const depWarns = val.dependency_warnings || {};
+        state.draftModules.forEach((m) => {
+          m.dependency_warnings = depWarns[m.id] || [];
+        });
+        renderPlanCards();
+        let confirmDep = false;
+        const warnEntries = Object.entries(depWarns);
+        if (val.valid && warnEntries.length > 0) {
+          const summary = warnEntries.map(([id, ws]) => `${id}: ${ws.join("; ")}`).join("\n");
+          if (!confirm(`Dependency warning(s):\n${summary}\n\nFix 'Depends On' or click OK to approve anyway.`)) {
+            box.innerHTML = `<div class="alert warn">Approval blocked: ${escapeHtml(summary)}</div>`;
+            return;
+          }
+          confirmDep = true;
+        }
+        const res = await api("/api/plan/approve", {
+          method: "POST",
+          body: JSON.stringify({ modules: state.draftModules, confirm_dependency_warnings: confirmDep }),
         });
         box.innerHTML = `<div class="alert ok">Wrote ${res.written.join(", ")}. Opening Spec Editor for final review before running.</div>`;
         await loadModules();
