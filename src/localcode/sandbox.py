@@ -88,25 +88,49 @@ def check_rebuild_needed(project_root: Path, image_name: str) -> tuple[bool, str
     return False, f"requirements.txt hash matches ({current_hash[:12]})"
 
 
-def generate_dockerfile(project_root: Path) -> str:
-    """Return Dockerfile contents with localcode.project label and optional requirements.txt."""
-    proj_label = re.sub(r"[^A-Za-z0-9._-]+", "-", project_root.resolve().name).strip("-") or "project"
-    label_line = f'LABEL {DOCKER_PROJECT_LABEL}="{proj_label}"\n'
-    req_path = resolve_in_jail(project_root, "requirements.txt")
-    if req_path.is_file():
-        return (
-            "FROM python:3.11-slim\n"
-            f"{label_line}"
-            "WORKDIR /app\n"
-            "COPY requirements.txt .\n"
-            "RUN pip install --no-cache-dir -r requirements.txt pytest\n"
+def generate_dockerfile(project_root: Path, *, language: str = "python") -> str:
+    """Return project Dockerfile built on top of the shared language base image."""
+    from localcode.adapters import get_adapter
+
+    return get_adapter(language).generate_project_dockerfile(project_root)
+
+
+def ensure_base_image(
+    language: str = "python",
+    *,
+    project_root: Path,
+    timeout: float = 600.0,
+) -> str:
+    """Ensure the shared toolchain base image exists locally, building it once if missing."""
+    from localcode.adapters import get_adapter
+
+    adapter = get_adapter(language)
+    base_name = adapter.base_image_name
+    if docker_image_exists(base_name):
+        return base_name
+
+    root = project_root.resolve()
+    base_df_path = resolve_in_jail(root, ".agent/sandbox/Dockerfile.base")
+    base_df_path.parent.mkdir(parents=True, exist_ok=True)
+    base_df_path.write_text(adapter.generate_base_dockerfile(), encoding="utf-8")
+    rel_base = base_df_path.relative_to(root).as_posix()
+    try:
+        res = subprocess.run(
+            ["docker", "build", "-t", base_name, "-f", rel_base, str(root)],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            shell=False,
+            timeout=timeout,
         )
-    return (
-        "FROM python:3.11-slim\n"
-        f"{label_line}"
-        "WORKDIR /app\n"
-        "RUN pip install --no-cache-dir pytest\n"
-    )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SandboxError(f"docker build base image {base_name} failed: {exc}") from exc
+    if res.returncode != 0:
+        detail = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
+        raise SandboxError(f"docker build -t {base_name} failed:\n{detail}")
+    return base_name
 
 
 def _run_docker(args: Sequence[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
@@ -279,10 +303,14 @@ def build_sandbox_image(
     if not ok:
         raise SandboxError(daemon_msg)
 
+    ensure_base_image(config.language, project_root=root, timeout=timeout)
     image_name = resolve_docker_image(config, root)
     dockerfile_path = resolve_in_jail(root, ".agent/sandbox/Dockerfile")
     dockerfile_path.parent.mkdir(parents=True, exist_ok=True)
-    dockerfile_path.write_text(generate_dockerfile(root), encoding="utf-8")
+    dockerfile_path.write_text(
+        generate_dockerfile(root, language=config.language),
+        encoding="utf-8",
+    )
 
     try:
         rel_dockerfile = dockerfile_path.relative_to(root).as_posix()

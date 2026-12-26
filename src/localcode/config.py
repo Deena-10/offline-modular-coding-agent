@@ -67,6 +67,14 @@ class LocalCodeConfig(BaseModel):
             )
         return value.strip().rstrip("/")
 
+    @field_validator("language")
+    @classmethod
+    def validate_supported_language(cls, value: str) -> str:
+        from localcode.adapters import get_adapter
+
+        adapter = get_adapter(value)
+        return adapter.name
+
 
 def load_config(project_root: Path | None = None) -> LocalCodeConfig:
     """Load .agent/config.yaml from project_root if present, otherwise return defaults."""

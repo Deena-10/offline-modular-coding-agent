@@ -12,6 +12,7 @@ from typing import Any
 from langchain_core.runnables import RunnableConfig
 from pydantic import ValidationError
 
+from localcode.adapters import get_adapter
 from localcode.budget import (
     PRIORITY_FILE_TREE,
     PRIORITY_IMPORTS_AND_DEPS,
@@ -239,8 +240,8 @@ def _build_relevant_signatures(
     return format_signatures_for_prompt(selected)
 
 
-def _format_deps_and_allowed(spec: ModuleSpec, project_root: Path) -> str:
-    deps = parse_project_dependencies(project_root)
+def _format_deps_and_allowed(spec: ModuleSpec, project_root: Path, *, language: str = "python") -> str:
+    deps = get_adapter(language).parse_dependencies(project_root)
     lines = ["ALLOWED IMPORTS (from spec):"]
     lines.extend(f"- {imp}" for imp in spec.allowed_imports) if spec.allowed_imports else lines.append("- (stdlib only)")
     if deps:
@@ -345,8 +346,10 @@ def coder_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         root, spec, state.get("written_signatures", {}), source_dirs=app_config.source_dirs
     )
 
+    adapter = get_adapter(app_config.language)
+    prompts = adapter.get_prompts()
     sections = [
-        ContextSection(priority=PRIORITY_SYSTEM, name="system", content=CODER_SYSTEM_PROMPT, trimmable=False),
+        ContextSection(priority=PRIORITY_SYSTEM, name="system", content=prompts.coder_system, trimmable=False),
         ContextSection(
             priority=PRIORITY_MODULE_SPEC,
             name="module_spec",
@@ -361,7 +364,7 @@ def coder_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         ContextSection(
             priority=PRIORITY_IMPORTS_AND_DEPS,
             name="allowed_imports",
-            content=_format_deps_and_allowed(spec, root),
+            content=_format_deps_and_allowed(spec, root, language=app_config.language),
         ),
         ContextSection(priority=PRIORITY_SIGNATURES, name="signatures", content=f"SIGNATURES:\n{sig_text}" if sig_text else ""),
         ContextSection(priority=PRIORITY_FILE_TREE, name="file_tree", content=f"PROJECT FILES:\n{build_file_tree(root, exclude=app_config.exclude)}"),
@@ -379,7 +382,7 @@ def coder_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     packed = pack_context(sections, max_tokens=prompt_budget_for_ctx(app_config.num_ctx))
     user_prompt = "\n\n".join(sec.content for sec in packed.sections if sec.priority > PRIORITY_SYSTEM)
     messages: list[dict[str, str]] = [
-        {"role": "system", "content": CODER_SYSTEM_PROMPT},
+        {"role": "system", "content": prompts.coder_system},
         {"role": "user", "content": user_prompt},
     ]
 
@@ -428,13 +431,13 @@ def coder_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     sig_entry = index_python_file(workspace.resolve(rel_path), root, source_dirs=app_config.source_dirs)
     written_sigs = {**state.get("written_signatures", {}), rel_path: sig_entry}
 
-    val = validate_python_imports(
+    val = adapter.validate_imports(
         code,
         root,
+        app_config,
         allowed_imports=spec.allowed_imports,
-        config=app_config,
         context_map={**context_map, **written_sigs},
-        file_path=rel_path,
+        target_rel_path=rel_path,
     )
     if val.missing_dependencies:
         return {
@@ -490,8 +493,10 @@ def tester_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     if not sig_text:
         sig_text = "\n".join(f"- {i}" for i in spec.interfaces)
 
+    adapter = get_adapter(app_config.language)
+    prompts = adapter.get_prompts()
     sections = [
-        ContextSection(priority=PRIORITY_SYSTEM, name="system", content=TESTER_SYSTEM_PROMPT, trimmable=False),
+        ContextSection(priority=PRIORITY_SYSTEM, name="system", content=prompts.tester_system, trimmable=False),
         ContextSection(
             priority=PRIORITY_MODULE_SPEC,
             name="acceptance",
@@ -506,7 +511,7 @@ def tester_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         ContextSection(
             priority=PRIORITY_IMPORTS_AND_DEPS,
             name="allowed_imports",
-            content=_format_deps_and_allowed(spec, root) + "\n- pytest",
+            content=_format_deps_and_allowed(spec, root, language=app_config.language) + "\n- pytest",
         ),
         ContextSection(priority=PRIORITY_SIGNATURES, name="signatures", content=f"SIGNATURES:\n{sig_text}"),
         ContextSection(priority=PRIORITY_PROJECT_SPEC, name="project_spec", content=_read_project_spec_excerpt(root)),
@@ -515,7 +520,7 @@ def tester_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     packed = pack_context(sections, max_tokens=prompt_budget_for_ctx(app_config.num_ctx))
     user_prompt = "\n\n".join(sec.content for sec in packed.sections if sec.priority > PRIORITY_SYSTEM)
     messages: list[dict[str, str]] = [
-        {"role": "system", "content": TESTER_SYSTEM_PROMPT},
+        {"role": "system", "content": prompts.tester_system},
         {"role": "user", "content": user_prompt},
     ]
 
@@ -563,13 +568,13 @@ def tester_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     files_written = [*state["files_written"], test_file]
 
     context_map = load_context_map(root)
-    val = validate_python_imports(
+    val = adapter.validate_imports(
         code,
         root,
+        app_config,
         allowed_imports=[*spec.allowed_imports, "pytest"],
-        config=app_config,
         context_map={**context_map, **state.get("written_signatures", {})},
-        file_path=test_file,
+        target_rel_path=test_file,
     )
     if val.missing_dependencies:
         return {
@@ -821,8 +826,10 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         f"TRACEBACK TAIL:\n{str(test_res.get('raw_tail', ''))[-1200:]}"
     )
 
+    adapter = get_adapter(app_config.language)
+    prompts = adapter.get_prompts()
     if regenerate:
-        sys_prompt = FIXER_ESCALATE_SYSTEM_PROMPT
+        sys_prompt = prompts.fixer_escalate_system
         history_text = "\n".join(f"- {h}" for h in state.get("fix_history", [])) or "- (none)"
         current_code_block = f"CURRENT CODE ({target_rel}):\n{snippet}\n\n" if test_res.get("category") == "review" else ""
         body_prompt = (
@@ -838,7 +845,7 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
             + (f"FAILING TEST FUNCTION:\n{failing_test_body}" if failing_test_body else "")
         )
     else:
-        sys_prompt = FIXER_SYSTEM_PROMPT
+        sys_prompt = prompts.fixer_system
         body_prompt = (
             f"DEFAULT TARGET FILE TO PATCH: {target_rel}\n"
             f"{test_edit_note}\n"
@@ -1009,13 +1016,13 @@ def fixer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         )
 
     patched_code = workspace.read_text(chosen_rel)
-    val = validate_python_imports(
+    val = adapter.validate_imports(
         patched_code,
         root,
+        app_config,
         allowed_imports=[*spec.allowed_imports, *(["pytest"] if not is_prod else [])],
-        config=app_config,
         context_map={**load_context_map(root), **written_sigs},
-        file_path=chosen_rel,
+        target_rel_path=chosen_rel,
     )
     if val.missing_dependencies:
         return {
@@ -1208,10 +1215,11 @@ def finalizer_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     duration = float(test_res.get("duration", 0.0) or 0.0)
 
     if status == "passing":
+        adapter = get_adapter(app_config.language)
         prod_paths = [pf.path for pf in spec.production_files if workspace.resolve(pf.path).is_file()]
-        update_context_map(
+        adapter.update_context_map(
             root,
-            prod_paths,
+            files=prod_paths,
             source_dirs=app_config.source_dirs,
             exclude=app_config.exclude,
         )

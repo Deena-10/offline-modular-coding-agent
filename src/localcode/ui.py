@@ -20,6 +20,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from localcode.adapters import get_adapter, list_adapters
 from localcode.audit_log import append_audit_event, read_audit_events
 from localcode.budget import (
     PRIORITY_FILE_TREE,
@@ -91,6 +92,7 @@ AI_DRAFT_WARNING = (
 _LOCALCODE_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 SPEC_TEMPLATE = """# Module: Example Module
+Language: python
 ## Goal
 One or two clear sentences describing what this module provides.
 ## Files
@@ -630,7 +632,9 @@ def create_app(
             "reviewer_enabled": cfg.reviewer_enabled,
             "non_throwaway": non_throwaway,
             "non_throwaway_reason": nt_reason,
-            "spec_template": SPEC_TEMPLATE,
+            "language": cfg.language,
+            "supported_languages": [a.name for a in list_adapters(supported_only=True)],
+            "spec_template": get_adapter(cfg.language).spec_template(),
         }
 
     @fastapi_app.post("/api/project/new")
