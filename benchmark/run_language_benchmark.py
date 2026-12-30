@@ -141,7 +141,10 @@ def _init_language_workspace(ws: Path, language: str) -> None:
             encoding="utf-8",
         )
     elif language == "rust":
-        pass
+        (ws / "Cargo.toml").write_text(
+            '[package]\nname = "bench_crate"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\nitoa = "1.0"\n',
+            encoding="utf-8",
+        )
 
 
 def _image_size_mb(image_name: str) -> str:

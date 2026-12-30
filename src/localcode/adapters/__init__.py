@@ -10,6 +10,7 @@ from localcode.adapters.java import JavaAdapter
 from localcode.adapters.javascript import JavaScriptAdapter
 from localcode.adapters.python import PythonAdapter
 from localcode.adapters.react import ReactAdapter
+from localcode.adapters.rust import RustAdapter
 
 _ADAPTERS: dict[str, LanguageAdapter] = {
     "python": PythonAdapter(),
@@ -17,6 +18,7 @@ _ADAPTERS: dict[str, LanguageAdapter] = {
     "java": JavaAdapter(),
     "javascript": JavaScriptAdapter(),
     "react": ReactAdapter(),
+    "rust": RustAdapter(),
 }
 
 
@@ -54,6 +56,7 @@ __all__ = [
     "LanguagePrompts",
     "PythonAdapter",
     "ReactAdapter",
+    "RustAdapter",
     "detect_project_language",
     "get_adapter",
     "list_adapters",

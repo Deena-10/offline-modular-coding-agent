@@ -35,3 +35,12 @@
 - Avg Time/Module: **56.41s**
 - Failure Categories: `{'fixer_no_change': 8, 'patch_failed': 5, 'blocked_by_dep': 3}`
 - Image Sizes: base=`751.5 MB`, project=`903.6 MB`
+
+## RUST Benchmark (3 runs, Docker sandbox)
+- Date (UTC): 2026-12-30T14:26:20.384937+00:00
+- Rating: **experimental** (10/24 = 41.7%)
+- Standalone+Backend (5 specs x 3): **9/15**
+- 3-Module Chain (3 specs x 3): **1/9**
+- Avg Time/Module: **47.42s**
+- Failure Categories: `{'bad_code': 4, 'fixer_no_change': 2, 'import_error': 3, 'blocked_by_dep': 5}`
+- Image Sizes: base=`1057.6 MB`, project=`1058.0 MB`
