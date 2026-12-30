@@ -29,13 +29,18 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     throw "cargo.exe not found. Install Rust via winget install Rustlang.Rustup and open a new terminal."
 }
 
-# Resolve Python interpreter for the launcher
+# Resolve Python interpreter for the launcher (prefer project .venv)
 if (-not $PythonExe) {
-    $PyCmd = Get-Command python -ErrorAction SilentlyContinue
-    if ($PyCmd) {
-        $PythonExe = $PyCmd.Source
+    $VenvPy = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+    if (Test-Path $VenvPy) {
+        $PythonExe = $VenvPy
     } else {
-        $PythonExe = "python"
+        $PyCmd = Get-Command python -ErrorAction SilentlyContinue
+        if ($PyCmd) {
+            $PythonExe = $PyCmd.Source
+        } else {
+            $PythonExe = "python"
+        }
     }
 }
 
