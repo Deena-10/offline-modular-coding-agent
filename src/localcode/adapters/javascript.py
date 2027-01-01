@@ -9,10 +9,6 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-import tree_sitter
-import tree_sitter_javascript
-import tree_sitter_typescript
-
 from localcode.adapters.base import LanguagePrompts
 from localcode.config import DEFAULT_EXCLUDE, LocalCodeConfig
 from localcode.deps_parser import DeclaredDependency
@@ -24,10 +20,6 @@ from localcode.workspace import resolve_in_jail
 
 NODE_BASE_IMAGE = "localcode-base-node:22-alpine"
 _DOCKER_PROJECT_LABEL = "localcode.project"
-
-_JS_LANGUAGE = tree_sitter.Language(tree_sitter_javascript.language())
-_TS_LANGUAGE = tree_sitter.Language(tree_sitter_typescript.language_typescript())
-_TSX_LANGUAGE = tree_sitter.Language(tree_sitter_typescript.language_tsx())
 
 _NODE_BUILTINS: frozenset[str] = frozenset(
     {
@@ -97,13 +89,22 @@ FIXER_ESCALATE_SYSTEM_PROMPT_JS = """HARD RULES:
 REMINDER: Output only ```ts code."""
 
 
-def _parser_for_path(path_or_name: str) -> tree_sitter.Parser:
+def _parser_for_path(path_or_name: str) -> Any:
+    try:
+        import tree_sitter
+        import tree_sitter_javascript
+        import tree_sitter_typescript
+    except ImportError as exc:
+        raise RuntimeError(
+            f"JS/TS/React adapter requires tree-sitter packages ({exc}). "
+            "Use D:\\Local Code Agent\\.venv\\Scripts\\python.exe."
+        ) from exc
     lower = path_or_name.lower()
     if lower.endswith(".tsx"):
-        return tree_sitter.Parser(_TSX_LANGUAGE)
+        return tree_sitter.Parser(tree_sitter.Language(tree_sitter_typescript.language_tsx()))
     if lower.endswith((".ts", ".mts", ".cts")):
-        return tree_sitter.Parser(_TS_LANGUAGE)
-    return tree_sitter.Parser(_JS_LANGUAGE)
+        return tree_sitter.Parser(tree_sitter.Language(tree_sitter_typescript.language_typescript()))
+    return tree_sitter.Parser(tree_sitter.Language(tree_sitter_javascript.language()))
 
 
 def parse_package_json(project_root: Path) -> dict[str, Any]:
@@ -141,11 +142,11 @@ def parse_package_json(project_root: Path) -> dict[str, Any]:
     }
 
 
-def _node_text(node: tree_sitter.Node, src_bytes: bytes) -> str:
+def _node_text(node: Any, src_bytes: bytes) -> str:
     return src_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
 
 
-def _extract_js_imports(tree: tree_sitter.Tree, src_bytes: bytes) -> list[tuple[str, int]]:
+def _extract_js_imports(tree: Any, src_bytes: bytes) -> list[tuple[str, int]]:
     out: list[tuple[str, int]] = []
     stack = [tree.root_node]
     while stack:
@@ -281,6 +282,15 @@ class JavaScriptAdapter:
     source_extension: str = ".ts"
     default_source_dirs: tuple[str, ...] = ("src",)
     default_test_dirs: tuple[str, ...] = ("tests",)
+
+    def is_available(self) -> tuple[bool, str]:
+        try:
+            import tree_sitter  # noqa: F401
+            import tree_sitter_javascript  # noqa: F401
+            import tree_sitter_typescript  # noqa: F401
+            return True, ""
+        except ImportError as exc:
+            return False, f"Missing {exc.name or 'tree_sitter_javascript'}; use .venv Python."
 
     def detect_project(self, project_root: Path) -> bool:
         root = project_root.resolve()

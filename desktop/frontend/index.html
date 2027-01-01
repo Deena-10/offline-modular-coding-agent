@@ -329,6 +329,16 @@
     <span><strong>No project folder granted.</strong> Pick a folder to authorize access for this session only.</span>
     <button id="btn-pick-folder" class="small primary">Pick Folder...</button>
   </div>
+  <div id="desktop-init-banner" class="desktop-banner warn">
+    <span><strong>Initialize this folder as a new project?</strong> This folder has no <code>.agent/</code> configuration yet.</span>
+    <div class="row">
+      <label class="row muted" style="font-size:11px;"><input type="checkbox" id="chk-init-git" style="width:auto;" /> Also run local git init</label>
+      <button id="btn-init-project" class="small primary">Initialize Project</button>
+    </div>
+  </div>
+  <div id="desktop-disabled-langs-banner" class="desktop-banner warn">
+    <span id="desktop-disabled-langs-text"></span>
+  </div>
   <div id="desktop-sandbox-banner" class="desktop-banner err">
     <span><strong>WARNING: Docker sandbox is OFF (sandbox: none).</strong> AI-written tests will run directly on Windows. Set <code>sandbox: docker</code> in <code>.agent/config.yaml</code>. Running is disabled in desktop mode until Docker sandbox is enabled.</span>
   </div>

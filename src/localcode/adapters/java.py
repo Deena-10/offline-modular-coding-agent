@@ -10,9 +10,6 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-import tree_sitter
-import tree_sitter_java
-
 from localcode.adapters.base import LanguagePrompts
 from localcode.config import DEFAULT_EXCLUDE, LocalCodeConfig
 from localcode.deps_parser import DeclaredDependency
@@ -24,7 +21,6 @@ from localcode.workspace import resolve_in_jail
 
 JAVA_BASE_IMAGE = "localcode-base-java:22-maven"
 _DOCKER_PROJECT_LABEL = "localcode.project"
-_JAVA_LANGUAGE = tree_sitter.Language(tree_sitter_java.language())
 
 # Maven [ERROR] /app/src/main/java/Foo.java:[12,5] message  OR  javac /app/.../Foo.java:12: error: ...
 _MVN_ERR_BRACKET_RE = re.compile(r"\[ERROR\]\s+((?:/app/)?[^:\r\n]+\.java):\[(\d+),\d+\]\s*(.+)")
@@ -91,8 +87,16 @@ FIXER_ESCALATE_SYSTEM_PROMPT_JAVA = """HARD RULES:
 REMINDER: Output only ```java code."""
 
 
-def _make_java_parser() -> tree_sitter.Parser:
-    return tree_sitter.Parser(_JAVA_LANGUAGE)
+def _make_java_parser() -> Any:
+    try:
+        import tree_sitter
+        import tree_sitter_java
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Java adapter requires tree-sitter and tree-sitter-java ({exc}). "
+            "Use D:\\Local Code Agent\\.venv\\Scripts\\python.exe."
+        ) from exc
+    return tree_sitter.Parser(tree_sitter.Language(tree_sitter_java.language()))
 
 
 def _strip_ns(tag: str) -> str:
@@ -158,7 +162,7 @@ def parse_pom_xml(project_root: Path) -> dict[str, Any]:
     }
 
 
-def _node_text(node: tree_sitter.Node, src_bytes: bytes) -> str:
+def _node_text(node: Any, src_bytes: bytes) -> str:
     return src_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
 
 
@@ -297,6 +301,14 @@ class JavaAdapter:
     source_extension: str = ".java"
     default_source_dirs: tuple[str, ...] = ("src/main/java", "src")
     default_test_dirs: tuple[str, ...] = ("src/test/java", "tests")
+
+    def is_available(self) -> tuple[bool, str]:
+        try:
+            import tree_sitter  # noqa: F401
+            import tree_sitter_java  # noqa: F401
+            return True, ""
+        except ImportError as exc:
+            return False, f"Missing {exc.name or 'tree_sitter_java'}; use .venv Python."
 
     def detect_project(self, project_root: Path) -> bool:
         root = project_root.resolve()

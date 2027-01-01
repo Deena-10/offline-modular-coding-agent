@@ -151,11 +151,18 @@ def test_desktop_grant_lifecycle_enforced_by_backend_and_revoked_on_close(
     # Unconfirmed grant rejected
     assert client.post("/api/grant", headers=headers, json={"path": str(proj), "confirmed": False}).status_code == 400
 
-    # Confirmed grant initializes .agent/ with sandbox: docker by default in desktop mode
+    # Confirmed grant grants access without auto-initializing .agent/
     g_res = client.post("/api/grant", headers=headers, json={"path": str(proj), "confirmed": True})
     assert g_res.status_code == 200
     assert g_res.json()["granted"] is True
-    assert g_res.json()["sandbox"] == "docker"
+    assert g_res.json()["initialized"] is False
+    assert not (proj / ".agent" / "config.yaml").exists()
+
+    # Separate confirmed init initializes .agent/ with sandbox: docker by default in desktop mode
+    i_res = client.post("/api/project/init", headers=headers, json={"confirmed": True, "init_git": False})
+    assert i_res.status_code == 200
+    assert i_res.json()["initialized"] is True
+    assert i_res.json()["sandbox"] == "docker"
     cfg_raw = yaml.safe_load((proj / ".agent" / "config.yaml").read_text(encoding="utf-8"))
     assert cfg_raw["sandbox"] == "docker"
 

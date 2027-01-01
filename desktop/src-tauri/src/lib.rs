@@ -218,6 +218,13 @@ impl BackendProcess {
                     .map(|r| r.join(".venv").join("Scripts").join("python.exe"))
                     .filter(|p| p.is_file())
             })
+            .or_else(|| {
+                env::current_exe().ok().and_then(|exe| {
+                    exe.ancestors()
+                        .map(|a| a.join(".venv").join("Scripts").join("python.exe"))
+                        .find(|p| p.is_file())
+                })
+            })
             .unwrap_or_else(|| PathBuf::from("python"));
 
         let parent_env: BTreeMap<String, String> = env::vars().collect();

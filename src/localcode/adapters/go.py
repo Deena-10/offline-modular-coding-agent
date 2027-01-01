@@ -9,9 +9,6 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-import tree_sitter
-import tree_sitter_go
-
 from localcode.adapters.base import LanguagePrompts
 from localcode.config import DEFAULT_EXCLUDE, LocalCodeConfig
 from localcode.deps_parser import DeclaredDependency
@@ -23,8 +20,6 @@ from localcode.workspace import resolve_in_jail
 
 GO_BASE_IMAGE = "localcode-base-go:1.23-alpine"
 _DOCKER_PROJECT_LABEL = "localcode.project"
-
-_GO_LANGUAGE = tree_sitter.Language(tree_sitter_go.language())
 
 _GO_MOD_MODULE_RE = re.compile(r"^\s*module\s+(\S+)", re.MULTILINE)
 _GO_MOD_VERSION_RE = re.compile(r"^\s*go\s+(\S+)", re.MULTILINE)
@@ -101,8 +96,16 @@ FIXER_ESCALATE_SYSTEM_PROMPT_GO = """HARD RULES:
 REMINDER: Output only ```go code."""
 
 
-def _make_go_parser() -> tree_sitter.Parser:
-    return tree_sitter.Parser(_GO_LANGUAGE)
+def _make_go_parser() -> Any:
+    try:
+        import tree_sitter
+        import tree_sitter_go
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Go adapter requires tree-sitter and tree-sitter-go ({exc}). "
+            "Use D:\\Local Code Agent\\.venv\\Scripts\\python.exe."
+        ) from exc
+    return tree_sitter.Parser(tree_sitter.Language(tree_sitter_go.language()))
 
 
 def parse_go_mod(project_root: Path) -> tuple[str, str, list[DeclaredDependency]]:
@@ -160,7 +163,7 @@ def _is_exported_go_ident(name: str) -> bool:
     return bool(name) and name[0].isupper()
 
 
-def _node_text(node: tree_sitter.Node, src_bytes: bytes) -> str:
+def _node_text(node: Any, src_bytes: bytes) -> str:
     return src_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
 
 
@@ -300,6 +303,14 @@ class GoAdapter:
     source_extension: str = ".go"
     default_source_dirs: tuple[str, ...] = ("pkg", "internal", "cmd", ".")
     default_test_dirs: tuple[str, ...] = ("pkg", "internal", ".")
+
+    def is_available(self) -> tuple[bool, str]:
+        try:
+            import tree_sitter  # noqa: F401
+            import tree_sitter_go  # noqa: F401
+            return True, ""
+        except ImportError as exc:
+            return False, f"Missing {exc.name or 'tree_sitter_go'}; use .venv Python."
 
     def detect_project(self, project_root: Path) -> bool:
         root = project_root.resolve()

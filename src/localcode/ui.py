@@ -6,6 +6,7 @@ import hmac
 import os
 import socket
 import threading
+import traceback
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -20,7 +21,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from localcode.adapters import get_adapter, list_adapters
+from localcode.adapters import get_adapter, list_adapters, list_disabled_adapters
 from localcode.audit_log import append_audit_event, read_audit_events
 from localcode.budget import (
     PRIORITY_FILE_TREE,
@@ -121,7 +122,13 @@ class ProjectSelectRequest(BaseModel):
 class GrantRequest(BaseModel):
     path: str = Field(min_length=1)
     confirmed: bool = False
-    init_if_missing: bool = True
+    init_if_missing: bool = False
+
+
+class ProjectInitRequest(BaseModel):
+    confirmed: bool = False
+    init_git: bool = False
+    project_root: str | None = None
 
 
 class SpecValidateRequest(BaseModel):
@@ -561,6 +568,31 @@ def create_app(
 
         return await call_next(request)
 
+    @fastapi_app.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        log_dir = _LOCALCODE_REPO_ROOT / ".test_workspaces" / "logs"
+        log_path = log_dir / "ui_errors.log"
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            tb = traceback.format_exc()
+            entry = (
+                f"[{datetime.now(timezone.utc).isoformat()}] "
+                f"{request.method} {request.url.path}\n{tb}\n{'-' * 60}\n"
+            )
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(entry)
+        except OSError:
+            pass
+        return JSONResponse(
+            status_code=500,
+            content={
+                "detail": (
+                    f"Internal error ({type(exc).__name__}): {exc}. "
+                    f"Full traceback logged to {log_path}."
+                )
+            },
+        )
+
     @fastapi_app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
         html_path = STATIC_DIR / "index.html"
@@ -625,7 +657,7 @@ def create_app(
             "granted": True,
             "desktop_mode": state.desktop_mode,
             "project_root": str(root),
-            "initialized": (root / ".agent").is_dir(),
+            "initialized": (root / ".agent" / "config.yaml").is_file(),
             "is_git": git_ok,
             "branch": current_branch(root) if git_ok else "",
             "base_branch": str(status_data.get("base_branch", "")),
@@ -652,6 +684,7 @@ def create_app(
                 }
                 for a in list_adapters(supported_only=True)
             ],
+            "disabled_languages": list_disabled_adapters(),
             "spec_template": get_adapter(cfg.language).spec_template(),
         }
 
@@ -745,13 +778,33 @@ def create_app(
             if state.job.running:
                 raise HTTPException(status_code=409, detail="Cannot change granted folder while a job is running.")
             state.granted_root = resolved
-        if req.init_if_missing and not (resolved / ".agent").is_dir():
+        if req.init_if_missing and not (resolved / ".agent" / "config.yaml").is_file():
             init_project(
                 resolved,
                 add_gitignore=True,
                 default_sandbox="docker" if state.desktop_mode else "none",
             )
         append_audit_event(resolved, "grant", folder=str(resolved), desktop_mode=state.desktop_mode)
+        return get_project()
+
+    @fastapi_app.post("/api/project/init")
+    def init_granted_project(req: ProjectInitRequest) -> dict[str, Any]:
+        import subprocess
+
+        if not req.confirmed:
+            raise HTTPException(
+                status_code=400,
+                detail="Explicit user confirmation is required before initializing an existing folder.",
+            )
+        root = state.require_root(req.project_root)
+        init_project(
+            root,
+            add_gitignore=True,
+            default_sandbox="docker" if state.desktop_mode else "none",
+        )
+        if req.init_git and not is_git_repo(root):
+            subprocess.run(["git", "init"], cwd=str(root), check=True, capture_output=True)
+        append_audit_event(root, "project_init", folder=str(root), init_git=req.init_git)
         return get_project()
 
     @fastapi_app.post("/api/grant/revoke")

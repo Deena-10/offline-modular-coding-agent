@@ -10,9 +10,6 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-import tree_sitter
-import tree_sitter_rust
-
 from localcode.adapters.base import LanguagePrompts
 from localcode.config import DEFAULT_EXCLUDE, LocalCodeConfig
 from localcode.deps_parser import DeclaredDependency
@@ -24,7 +21,6 @@ from localcode.workspace import resolve_in_jail
 
 RUST_BASE_IMAGE = "localcode-base-rust:1.83-slim"
 _DOCKER_PROJECT_LABEL = "localcode.project"
-_RUST_LANGUAGE = tree_sitter.Language(tree_sitter_rust.language())
 
 _RUSTC_ARROW_RE = re.compile(r"^\s*-->\s*(?:/app/)?([^:\r\n]+\.rs):(\d+):\d+")
 _RUST_PANIC_RE = re.compile(r"panicked at\s+(?:/app/)?([^:\r\n]+\.rs):(\d+):\d+:")
@@ -81,8 +77,16 @@ FIXER_ESCALATE_SYSTEM_PROMPT_RUST = """HARD RULES:
 REMINDER: Output only ```rust code."""
 
 
-def _make_rust_parser() -> tree_sitter.Parser:
-    return tree_sitter.Parser(_RUST_LANGUAGE)
+def _make_rust_parser() -> Any:
+    try:
+        import tree_sitter
+        import tree_sitter_rust
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Rust adapter requires tree-sitter and tree-sitter-rust ({exc}). "
+            "Use D:\\Local Code Agent\\.venv\\Scripts\\python.exe."
+        ) from exc
+    return tree_sitter.Parser(tree_sitter.Language(tree_sitter_rust.language()))
 
 
 def parse_cargo_toml(project_root: Path) -> dict[str, Any]:
@@ -115,11 +119,11 @@ def parse_cargo_toml(project_root: Path) -> dict[str, Any]:
     return {"package_name": pkg_name, "dependencies": deps}
 
 
-def _node_text(node: tree_sitter.Node, src_bytes: bytes) -> str:
+def _node_text(node: Any, src_bytes: bytes) -> str:
     return src_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
 
 
-def _has_pub(node: tree_sitter.Node, src_bytes: bytes) -> bool:
+def _has_pub(node: Any, src_bytes: bytes) -> bool:
     for ch in node.children:
         if ch.type == "visibility_modifier" and _node_text(ch, src_bytes).startswith("pub"):
             return True
@@ -232,6 +236,14 @@ class RustAdapter:
     source_extension: str = ".rs"
     default_source_dirs: tuple[str, ...] = ("src",)
     default_test_dirs: tuple[str, ...] = ("tests", "src")
+
+    def is_available(self) -> tuple[bool, str]:
+        try:
+            import tree_sitter  # noqa: F401
+            import tree_sitter_rust  # noqa: F401
+            return True, ""
+        except ImportError as exc:
+            return False, f"Missing {exc.name or 'tree_sitter_rust'}; use .venv Python."
 
     def detect_project(self, project_root: Path) -> bool:
         root = project_root.resolve()

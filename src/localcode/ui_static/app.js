@@ -134,6 +134,19 @@ async function loadProject() {
   document.getElementById("btn-revoke").style.display = isDesktop && isGranted ? "inline-block" : "none";
   document.getElementById("btn-sidebar-revoke").style.display = isDesktop && isGranted ? "inline-block" : "none";
   document.getElementById("desktop-grant-banner").classList.toggle("open", isDesktop && !isGranted);
+  const initBanner = document.getElementById("desktop-init-banner");
+  if (initBanner) initBanner.classList.toggle("open", isGranted && !data.initialized);
+  const disBanner = document.getElementById("desktop-disabled-langs-banner");
+  const disText = document.getElementById("desktop-disabled-langs-text");
+  const disEntries = Object.entries(data.disabled_languages || {});
+  if (disBanner && disText) {
+    if (disEntries.length) {
+      disText.textContent = "Disabled languages (missing tree-sitter): " + disEntries.map(([k, v]) => `${k} (${v})`).join(" | ");
+      disBanner.classList.add("open");
+    } else {
+      disBanner.classList.remove("open");
+    }
+  }
 
   const desktopSandboxWarn = isDesktop && isGranted && data.sandbox !== "docker";
   document.getElementById("desktop-sandbox-banner").classList.toggle("open", desktopSandboxWarn);
@@ -294,7 +307,7 @@ async function confirmGrantFolder() {
       body: JSON.stringify({
         path: state.pendingGrantPath,
         confirmed: true,
-        init_if_missing: true,
+        init_if_missing: false,
       }),
     });
     closeGrantModal();
@@ -1023,6 +1036,18 @@ function bindListeners() {
   onClick("btn-pick-folder", pickDesktopFolder);
   onClick("btn-grant-cancel", closeGrantModal);
   onClick("btn-grant-confirm", confirmGrantFolder);
+  onClick("btn-init-project", async () => {
+    const chk = document.getElementById("chk-init-git");
+    try {
+      await api("/api/project/init", {
+        method: "POST",
+        body: JSON.stringify({ confirmed: true, init_git: Boolean(chk && chk.checked) }),
+      });
+      await refreshAll();
+    } catch (err) {
+      alert(err.message);
+    }
+  });
   onClick("btn-new-proj-cancel", closeNewProjectModal);
   onClick("btn-new-proj-confirm", confirmCreateNewProject);
   onClick("btn-merge-cancel", closeMergeModal);
