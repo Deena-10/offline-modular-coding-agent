@@ -308,6 +308,33 @@ impl BackendProcess {
             }
         };
 
+        // Startup self-check: wait for /api/health before showing the window.
+        let health_deadline = Instant::now() + Duration::from_secs(12);
+        let mut health_ok = false;
+        let mut last_health_err = String::new();
+        while Instant::now() < health_deadline {
+            match loopback_http_request(port, &token, "GET", "/api/health?probe=false", None) {
+                Ok(resp) if resp.status == 200 => {
+                    health_ok = true;
+                    break;
+                }
+                Ok(resp) => {
+                    last_health_err = format!("HTTP {}: {}", resp.status, resp.body);
+                }
+                Err(err) => {
+                    last_health_err = err;
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if !health_ok {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "Backend startup self-check (/api/health) failed: {last_health_err}"
+            ));
+        }
+
         Ok(Self {
             port,
             token,
@@ -613,13 +640,16 @@ pub fn validate_selected_folder_with_repo(
 }
 
 #[tauri::command]
-fn backend_request(
+async fn backend_request(
     state: tauri::State<'_, Arc<BackendProcess>>,
     method: String,
     path: String,
     body: Option<String>,
 ) -> Result<BackendHttpResponse, String> {
-    state.request(&method, &path, body.as_deref())
+    let backend = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || backend.request(&method, &path, body.as_deref()))
+        .await
+        .map_err(|e| format!("Backend task join error: {e}"))?
 }
 
 #[tauri::command]

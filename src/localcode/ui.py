@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from localcode.adapters import get_adapter, list_adapters
@@ -568,6 +568,16 @@ def create_app(
             raise HTTPException(status_code=500, detail="UI HTML asset missing.")
         return HTMLResponse(content=html_path.read_text(encoding="utf-8"))
 
+    @fastapi_app.get("/app.js")
+    def app_js() -> Response:
+        js_path = STATIC_DIR / "app.js"
+        if not js_path.is_file():
+            raise HTTPException(status_code=500, detail="UI JS asset missing.")
+        return Response(
+            content=js_path.read_text(encoding="utf-8"),
+            media_type="application/javascript; charset=utf-8",
+        )
+
     @fastapi_app.get("/api/project")
     def get_project() -> dict[str, Any]:
         with state.lock:
@@ -809,12 +819,24 @@ def create_app(
             root = state.granted_root
         cfg = load_config(root) if root is not None else LocalCodeConfig(sandbox="docker" if state.desktop_mode else "none")
 
+        def _fast_health_client(c: LocalCodeConfig) -> OllamaClient:
+            import httpx
+
+            return OllamaClient(
+                c,
+                max_http_retries=0,
+                http_client=httpx.Client(
+                    base_url=c.ollama_url.rstrip("/"),
+                    timeout=httpx.Timeout(2.0, connect=1.0),
+                ),
+            )
+
         items, all_ok, gpu_pct = cli_mod.collect_health_report(
             cfg,
             skip_prompt=not probe,
             project_root=root,
             always_check_docker=True,
-            client_factory=state.client_factory,
+            client_factory=state.client_factory or (None if probe else _fast_health_client),
         )
 
         ollama_exposed = any(

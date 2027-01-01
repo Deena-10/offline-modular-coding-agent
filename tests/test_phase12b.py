@@ -108,9 +108,12 @@ def test_ui_static_and_desktop_frontend_match_and_have_dep_warning() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     ui_html = (repo_root / "src" / "localcode" / "ui_static" / "index.html").read_text(encoding="utf-8")
     desktop_html = (repo_root / "desktop" / "frontend" / "index.html").read_text(encoding="utf-8")
+    ui_js = (repo_root / "src" / "localcode" / "ui_static" / "app.js").read_text(encoding="utf-8")
+    desktop_js = (repo_root / "desktop" / "frontend" / "app.js").read_text(encoding="utf-8")
     assert ui_html == desktop_html
-    assert "Missing Depends on warning:" in ui_html
-    assert "confirm_dependency_warnings" in ui_html
+    assert ui_js == desktop_js
+    assert "Missing Depends on warning:" in ui_js
+    assert "confirm_dependency_warnings" in ui_js
 
 
 def test_generate_dockerfile_includes_localcode_project_label(tmp_path: Path) -> None:

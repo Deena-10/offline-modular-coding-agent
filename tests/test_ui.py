@@ -121,9 +121,12 @@ def test_ui_binds_strictly_loopback_and_has_no_external_resources() -> None:
 
     # Zero CDN/external HTTP links or remote script/stylesheet references
     assert not re.findall(r"https?://", html, re.IGNORECASE)
+    js_resp = client.get("/app.js")
+    assert js_resp.status_code == 200
+    assert not re.findall(r"https?://", js_resp.text, re.IGNORECASE)
     # Spec editor tab is primary active tab; Chat/Plan warning present
     assert '<button class="tab-btn active" data-tab="spec"' in html
-    assert AI_DRAFT_WARNING in html
+    assert AI_DRAFT_WARNING in js_resp.text
 
 
 def test_ui_full_workflow_project_switch_spec_plan_run_results_health_reset(

@@ -298,7 +298,11 @@ def test_welcome_performance_and_offline_static_constraints() -> None:
     assert "Welcome to LocalCode" in html
     assert "5. Start by clicking" in html
 
+    js = (REPO_ROOT / "src" / "localcode" / "ui_static" / "app.js").read_text(encoding="utf-8")
+    desktop_js = (REPO_ROOT / "desktop" / "frontend" / "app.js").read_text(encoding="utf-8")
+    assert js == desktop_js
+
     # No polling faster than 1000ms
-    intervals = [int(m.group(1)) for m in re.finditer(r"setInterval\([^,]+,\s*(\d+)\)", html)]
+    intervals = [int(m.group(1)) for m in re.finditer(r"setInterval\([^,]+,\s*(\d+)\)", js)]
     assert intervals and all(ms >= 1000 for ms in intervals)
     assert scan_non_loopback_urls(REPO_ROOT) == []

@@ -47,6 +47,7 @@ if (-not $PythonExe) {
 # 1. Sync offline UI frontend from single source of truth
 New-Item -ItemType Directory -Force -Path $FrontendDir | Out-Null
 Copy-Item -Force (Join-Path $RepoRoot "src\localcode\ui_static\index.html") (Join-Path $FrontendDir "index.html")
+Copy-Item -Force (Join-Path $RepoRoot "src\localcode\ui_static\app.js") (Join-Path $FrontendDir "app.js")
 
 # 2. Build Tauri release binary offline (produces portable exe cleanly; try NSIS installer too if makensis exists)
 Push-Location $TauriDir
